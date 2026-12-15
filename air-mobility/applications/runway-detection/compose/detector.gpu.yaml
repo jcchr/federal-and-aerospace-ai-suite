@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# Grant native GPU device access to inference and telemetry services.
+
+services:
+  dlsps:
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${GPU_GID:?Set GPU_GID to the render node group ID}"
+
+  metrics-manager:
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${GPU_GID:?Set GPU_GID to the render node group ID}"
+    cap_add:
+      - SYS_PTRACE

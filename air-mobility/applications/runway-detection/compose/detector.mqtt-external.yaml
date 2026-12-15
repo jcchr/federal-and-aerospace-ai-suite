@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# Publish directly to an external anonymous MQTT broker.
+
+services:
+  dlsps:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+  pipeline-starter:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      MQTT_HOST: ${MQTT_HOST:?Set MQTT_HOST}
+    # Replace the default dependency on the local broker.
+    depends_on: !override
+      dlsps:
+        condition: service_healthy

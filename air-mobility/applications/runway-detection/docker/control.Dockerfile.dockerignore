@@ -1,0 +1,8 @@
+**
+!control_service
+!control_service/*.py
+!control_service/requirements.txt
+!control_ui
+!control_ui/**
+!detector_runtime
+!detector_runtime/*.py

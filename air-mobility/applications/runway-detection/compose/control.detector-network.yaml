@@ -1,0 +1,9 @@
+# Optional same-host attachment to the detector Compose network.
+services:
+  control:
+    networks:
+      - detector
+networks:
+  detector:
+    name: ${DETECTOR_NETWORK:-runway-detector_default}
+    external: true

@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+name: control-app
+services:
+  control:
+    image: runway-control:local
+    build:
+      context: .
+      dockerfile: docker/control.Dockerfile
+    environment:
+      DETECTOR_URL: ${DETECTOR_URL:-http://control-adapter:8000}
+      MQTT_ADDRESS: ${MQTT_ADDRESS:-tcp://mosquitto:1883}
+      MQTT_TOPIC: ${MQTT_TOPIC:-runway/detections}
+      MQTT_USERNAME: ${MQTT_USERNAME:-}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:-}
+    ports:
+      - "${CONTROL_BIND:-127.0.0.1}:${CONTROL_PORT:-8000}:8000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    restart: unless-stopped

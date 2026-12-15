@@ -1,0 +1,6 @@
+{
+  "TLS": true,
+  "ssl_verify": 1,
+  "ssl_enable_server_cert_auth": 1,
+  "ssl_CA_certificate": "/etc/ssl/certs/ca-certificates.crt"
+}

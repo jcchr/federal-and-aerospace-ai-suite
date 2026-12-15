@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# Grant native NPU device access and add its device group.
+
+services:
+  dlsps:
+    devices:
+      - /dev/accel:/dev/accel
+    group_add:
+      - "${NPU_GID:?Set NPU_GID to the accelerator node group ID}"
+
+  metrics-manager:
+    devices:
+      - /dev/accel:/dev/accel
+    privileged: true

@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+services:
+  dlsps:
+    volumes:
+      - previews:/preview
+  control-adapter:
+    image: runway-control:local
+    build:
+      context: .
+      dockerfile: docker/control.Dockerfile
+    command: [python, main.py, detector, --host, 0.0.0.0]
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      IMAGE_ROOT: /images
+      PREVIEW_ROOT: /preview
+      DLSPS_URL: http://dlsps:8080
+      METRICS_URL: http://metrics-manager:9090
+      MQTT_PUBLISH_ADDRESS: ${MQTT_PUBLISH_ADDRESS:-mosquitto:1883}
+      AIRPORT: ${AIRPORT:-KATL}
+      SOURCE: ${SOURCE:-arcgis}
+    ports:
+      - "${DETECTOR_BIND:-127.0.0.1}:${DETECTOR_CONTROL_PORT:-8090}:8000"
+    volumes:
+      - "${IMAGE_DIR:-./data/images}:/images"
+      - previews:/preview:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    restart: unless-stopped
+    depends_on:
+      dlsps:
+        condition: service_healthy
+volumes:
+  previews:
+    name: runway-detector_previews
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=256m,uid=1999,gid=1999,mode=0755

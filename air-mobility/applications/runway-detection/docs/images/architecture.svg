@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1040" viewBox="0 0 1440 1040" role="img" aria-labelledby="title description">
+  <title id="title">Runway Detection Application Architecture</title>
+  <desc id="description">Prepared image sequences, video, or RTSP feed the detector pipeline. A detector-side adapter connects the control service to DLSPS, Metrics Manager, and source or preview images. Detections flow over the local MQTT broker to the control service. Operators manage pipelines and view results in the browser UI. The control service may run on the detector host or a separate host.</desc>
+  <defs>
+    <marker id="video-arrow" viewBox="0 0 10 10" refX="0" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#5fd4e8"/></marker>
+    <marker id="mqtt-arrow" viewBox="0 0 10 10" refX="0" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#c3a6ff"/></marker>
+    <marker id="rest-arrow" viewBox="0 0 10 10" refX="0" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#7fb2ff"/></marker>
+    <marker id="files-arrow" viewBox="0 0 10 10" refX="0" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#f4c779"/></marker>
+    <marker id="metrics-arrow" viewBox="0 0 10 10" refX="0" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#8be0b5"/></marker>
+    <style>
+      svg { font-family: system-ui, 'Segoe UI', sans-serif; }
+      .lane { fill: rgba(255,255,255,0.02); stroke: rgba(255,255,255,0.07); }
+      .lane-title { fill: #8ea4bf; font-size: 14px; font-weight: 600; }
+      .heading { fill: #edf4ff; font-size: 26px; font-weight: 700; }
+      .subtitle { fill: #a9bcd3; font-size: 15px; }
+      .box { fill: #1c3149; stroke: #4a6688; stroke-width: 1.5; }
+      .app { fill: #1a3a4c; stroke: #5aa7b0; }
+      .oep { fill: #10335a; stroke: #3fa0ff; stroke-width: 2.5; }
+      .optional { stroke-dasharray: 6 5; }
+      .node-title { fill: #edf4ff; font-size: 18px; font-weight: 700; }
+      .node-desc { fill: #a9bcd3; font-size: 14px; }
+      .label { font-size: 13px; font-weight: 600; }
+      .default { text-decoration: underline; }
+      .edge { fill: none; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+      .video { stroke: #5fd4e8; }
+      .mqtt { stroke: #c3a6ff; }
+      .rest { stroke: #7fb2ff; }
+      .files { stroke: #f4c779; }
+      .metrics { stroke: #8be0b5; }
+      .optional-edge { stroke-dasharray: 6 6; }
+      .legend { fill: #a9bcd3; font-size: 13px; }
+    </style>
+  </defs>
+
+  <rect width="1440" height="1040" rx="14" fill="#0f1d31"/>
+  <text x="30" y="46" class="heading">Runway Detector</text>
+  <text x="30" y="72" class="subtitle">Video inference and detection events</text>
+
+  <rect x="20" y="100" width="1400" height="830" rx="14" class="lane"/>
+  <text x="36" y="126" class="lane-title">RUNWAY DETECTION APPLICATION</text>
+  <rect x="35" y="150" width="305" height="760" rx="12" class="lane"/>
+  <text x="51" y="176" class="lane-title">INPUTS</text>
+  <rect x="360" y="150" width="1040" height="760" rx="12" class="lane"/>
+  <text x="376" y="176" class="lane-title">RUNWAY DETECTOR</text>
+
+  <g>
+    <rect x="45" y="285" width="240" height="94" rx="8" class="box"/>
+    <text x="63" y="318" class="node-title default">4K images</text>
+    <text x="63" y="345" class="node-desc">Looping image sequence</text>
+    <rect x="45" y="425" width="240" height="76" rx="8" class="box optional"/>
+    <text x="63" y="454" class="node-title">Original images</text>
+    <text x="63" y="480" class="node-desc">Full-resolution image sequence</text>
+    <rect x="45" y="570" width="240" height="76" rx="8" class="box optional"/>
+    <text x="63" y="599" class="node-title">RTSP stream</text>
+    <text x="63" y="625" class="node-desc">Live video source</text>
+  </g>
+
+  <g>
+    <rect x="395" y="200" width="220" height="92" rx="8" class="box app"/>
+    <text x="413" y="233" class="node-title">Pipeline starter</text>
+    <text x="413" y="261" class="node-desc">Configures and starts inference</text>
+
+    <rect x="650" y="400" width="330" height="150" rx="8" class="box oep"/>
+    <text x="672" y="438" class="node-title">DL Streamer Pipeline Server</text>
+    <text x="672" y="468" class="node-desc">Runs runway detection</text>
+    <text x="672" y="492" class="node-desc">and publishes timestamped results</text>
+
+    <rect x="1010" y="200" width="320" height="92" rx="8" class="box"/>
+    <text x="1028" y="233" class="node-title default">Mosquitto</text>
+    <text x="1028" y="261" class="node-desc">Local MQTT broker</text>
+
+    <rect x="395" y="535" width="205" height="100" rx="8" class="box"/>
+    <text x="413" y="572" class="node-title">OpenVINO models</text>
+    <text x="413" y="600" class="node-desc"><tspan class="default">YOLO26</tspan> / YOLO11</text>
+
+    <rect x="395" y="675" width="205" height="105" rx="8" class="box"/>
+    <text x="413" y="712" class="node-title">Inference device</text>
+    <text x="413" y="740" class="node-desc"><tspan class="default">CPU</tspan> / GPU / NPU</text>
+
+    <rect x="650" y="675" width="330" height="105" rx="8" class="box oep"/>
+    <text x="672" y="712" class="node-title">Metrics Manager</text>
+    <text x="672" y="740" class="node-desc">Host/device metrics</text>
+
+    <rect x="1010" y="675" width="320" height="105" rx="8" class="box app"/>
+    <text x="1028" y="712" class="node-title">Detector adapter</text>
+    <text x="1028" y="740" class="node-desc">Pipeline, metrics, and image API</text>
+
+    <rect x="1010" y="400" width="320" height="150" rx="8" class="box app"/>
+    <text x="1028" y="438" class="node-title">Control service</text>
+    <text x="1028" y="468" class="node-desc">Browser UI, REST API, and SSE</text>
+    <text x="1028" y="492" class="node-desc">Pipeline control, preview, resources</text>
+
+  </g>
+
+  <g>
+    <path d="M285 332H330" class="edge video"/>
+    <path d="M285 463H330" class="edge video optional-edge"/>
+    <path d="M285 608H330" class="edge video optional-edge"/>
+    <path d="M330 332V475" class="edge video"/>
+    <path d="M330 475V608" class="edge video optional-edge"/>
+    <path d="M330 475H640" class="edge video" marker-end="url(#video-arrow)"/>
+    <text x="410" y="460" fill="#5fd4e8" class="label">video frames</text>
+
+    <path d="M505 292V315H815V390" class="edge rest" marker-end="url(#rest-arrow)"/>
+    <text x="650" y="303" fill="#7fb2ff" class="label">REST</text>
+    <path d="M600 585H620V430H640" class="edge files" marker-end="url(#files-arrow)"/>
+    <path d="M600 730H635V520H640" class="edge metrics" marker-end="url(#metrics-arrow)"/>
+
+    <path d="M980 430H995V246H1000" class="edge mqtt" marker-end="url(#mqtt-arrow)"/>
+    <text x="900" y="385" fill="#c3a6ff" class="label">detections</text>
+    <path d="M1170 292V390" class="edge mqtt" marker-end="url(#mqtt-arrow)"/>
+    <text x="1185" y="350" fill="#c3a6ff" class="label">MQTT</text>
+    <path d="M1170 550V665" class="edge rest" marker-end="url(#rest-arrow)"/>
+    <text x="1185" y="615" fill="#7fb2ff" class="label">HTTP</text>
+    <path d="M980 730H1000" class="edge metrics" marker-end="url(#metrics-arrow)"/>
+    <text x="885" y="713" fill="#8be0b5" class="label">metrics API</text>
+  </g>
+
+  <g class="legend">
+    <text x="35" y="1000"><tspan class="default">Underlined</tspan> = default</text>
+    <path d="M207 995H240" class="edge rest optional-edge"/>
+    <text x="251" y="1000">Optional alternative</text>
+    <path d="M425 995H458" class="edge video"/>
+    <text x="469" y="1000">Video</text>
+    <path d="M540 995H573" class="edge mqtt"/>
+    <text x="584" y="1000">MQTT</text>
+    <path d="M660 995H693" class="edge rest"/>
+    <text x="704" y="1000">REST</text>
+    <path d="M772 995H805" class="edge files"/>
+    <text x="816" y="1000">Model</text>
+    <path d="M890 995H923" class="edge metrics"/>
+    <text x="934" y="1000">Device / metrics</text>
+    <text x="1100" y="1000">Control may run on a separate host.</text>
+  </g>
+</svg>

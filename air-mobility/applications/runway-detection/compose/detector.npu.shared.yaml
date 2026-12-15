@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# Add NPU access when the GPU overlay already supplies the shared device group.
+
+services:
+  dlsps:
+    devices:
+      - /dev/accel:/dev/accel
+
+  metrics-manager:
+    devices:
+      - /dev/accel:/dev/accel
+    privileged: true

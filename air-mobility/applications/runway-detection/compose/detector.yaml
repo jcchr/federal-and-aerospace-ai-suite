@@ -1,0 +1,99 @@
+# SPDX-FileCopyrightText: (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+# Define the default inference, telemetry, MQTT, and pipeline starter services.
+
+x-dlsps-image: &dlsps-image intel/dlstreamer-pipeline-server:2026.3.0-ubuntu24-2.0-rc3@sha256:9bc72334b9cb9892ea32563520ca33be15e5fce2b0a442f3b087910f3719eebd
+
+name: runway-detector
+services:
+  # Run the inference pipeline and publish detection metadata.
+  dlsps:
+    image: *dlsps-image
+    pull_policy: never
+    # Docker client proxy settings are injected at container creation. Paho 1.3.13
+    # treats empty proxy variables as configured, so unset them before starting DLSPS.
+    entrypoint: ["/bin/bash", "-c"]
+    command: ["unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy; exec ./run.sh"]
+    environment:
+      DEVICE: ${DEVICE:-CPU}
+      GST_TRACERS: ${GST_TRACERS:-}
+      GST_DEBUG: ${GST_DEBUG:-}
+    ports:
+      - "${DLSPS_PORT:-8080}:8080"
+    volumes:
+      - "${MODEL_DIR:-./data/models}:/home/pipeline-server/resources/models/runway:ro"
+      - "${IMAGE_DIR:-./data/images}:/home/pipeline-server/resources/images/runway:ro"
+      - ./detector_config:/home/pipeline-server/resources/config:ro
+      - ./detector_runtime:/home/pipeline-server/resources/runtime:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/pipelines', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  # Expose host and available accelerator telemetry.
+  metrics-manager:
+    image: intel/metrics-manager:2026.3.0-rc2@sha256:a60605310d6df8020172efc27d3b0ac145268413375a7efe00614d578c288041
+    pull_policy: never
+    pid: host
+    environment:
+      METRICS_MANAGER_HOSTNAME: ${METRICS_MANAGER_HOSTNAME:-runway-host}
+    ports:
+      - "${METRICS_API_PORT:-9090}:9090"
+      - "${METRICS_PROMETHEUS_PORT:-9273}:9273"
+    volumes:
+      - /sys:/sys:ro
+      - /run:/run:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9090/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  # Provide the default local MQTT broker for detection events.
+  mosquitto:
+    image: eclipse-mosquitto:2.0.22@sha256:81a6193ae693942a3231cd3ac52875b02b7e3a19da671b2fb4b55cc874c5b279
+    pull_policy: never
+    ports:
+      - "${MQTT_PORT:-1883}:1883"
+    volumes:
+      - ./detector_config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    healthcheck:
+      test: ["CMD", "mosquitto_pub", "-h", "127.0.0.1", "-t", "runway/health", "-m", "ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  # Submit the configured pipeline after its dependencies are healthy, then exit.
+  pipeline-starter:
+    image: *dlsps-image
+    pull_policy: never
+    # Match the host user so generated image-sequence links remain accessible.
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    entrypoint: ["python3", "-u"]
+    command: ["/app/start_pipeline.py"]
+    environment:
+      DLSPS_URL: http://dlsps:8080
+      IMAGE_ROOT: /images
+      AIRPORT: ${AIRPORT:-KATL}
+      SOURCE: ${SOURCE:-arcgis}
+      INPUT_TYPE: ${INPUT_TYPE:-4k}
+      INPUT_FRAMERATE: ${INPUT_FRAMERATE:-unlimited}
+      RTSP_URI: ${RTSP_URI:-}
+      MODEL: ${MODEL:-yolo26}
+      DEVICE: ${DEVICE:-CPU}
+      CONFIDENCE: ${CONFIDENCE:-0.25}
+      MQTT_TOPIC: ${MQTT_TOPIC:-runway/detections}
+    volumes:
+      - ./detector_runtime:/app:ro
+      - "${IMAGE_DIR:-./data/images}:/images"
+    depends_on:
+      dlsps:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+    restart: "no"
