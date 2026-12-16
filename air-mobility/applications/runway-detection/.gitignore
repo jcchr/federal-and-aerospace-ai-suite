@@ -1,5 +1,4 @@
-/models/
-/images/
+/data/
 __pycache__/
 *.pyc
 *.db
