@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
-import {actionsFor, availableDevices, bbox, eventParser, fpsForPipeline, resourceView, formatReading} from "./core.mjs?v=24";
+import {actionsFor, availableDevices, bbox, cameraModeOptions, eventParser, fpsForPipeline, latencyForPipeline, resourceView, formatReading, resourceHistory} from "./core.mjs?v=28";
 import {icon} from "./icons.mjs?v=18";
 
 const element = id => document.getElementById(id);
@@ -8,8 +8,9 @@ const state = {pipelines: new Map(), selected: null, connected: false, pending: 
   services: {}, metrics: null, host: "", revision: 0, stream: null, previewAbort: null,
   previewBusy: false, previewPending: null, previewKey: null, shownPayload: null,
   listSignature: null, actionSignature: null, previewProblem: null, shownSample: null,
-  devices: [],
-  resourcesExpanded: false};
+  devices: [], cameras: [], cameraModes: [], cameraModeDevice: "", cameraModeRevision: 0, cameraModeStatus: "",
+  resourcesExpanded: false, resourceMetric: "CPU", resourceHistory: [], resourceHistoryHost: "",
+  snapshotReceived: 0, latencyExpired: false};
 for (const node of document.querySelectorAll("[data-icon]")) node.replaceChildren(icon(node.dataset.icon));
 
 function node(tag, className, text) {
@@ -27,6 +28,9 @@ function formatTime(value) {
   return Number.isNaN(date.getTime()) ? "Unavailable" : date.toLocaleTimeString([], {hour12: false});
 }
 function selected() { return state.pipelines.get(state.selected); }
+function liveLatency(record) {
+  return state.connected && Date.now() - state.snapshotReceived < 5000 ? latencyForPipeline(record) : null;
+}
 async function api(path, options = {}) {
   const response = await fetch(path, {...options, headers: {...options.headers, ...(options.body ? {"Content-Type": "application/json"} : {})}, cache: "no-store"});
   if (!response.ok) {
@@ -48,22 +52,30 @@ function renderPipelines() {
   const items = [...state.pipelines.values()];
   items.sort((first, second) => Number(second.state === "RUNNING") - Number(first.state === "RUNNING"));
   const signature = JSON.stringify([state.selected, items.map(record => [record.id, record.config.name, record.state, record.config.device])]);
-  if (state.listSignature === signature) return;
-  state.listSignature = signature;
-  element("pipeline-count").textContent = String(items.length);
-  const buttons = items.map(record => {
-    const button = node("button", "pipeline-item");
-    button.type = "button";
-    button.setAttribute("aria-pressed", String(record.id === state.selected));
-    button.title = record.config.name;
-    button.append(node("strong", "", record.config.name));
-    const status = node("small", "", `${record.state} / ${record.config.device}`);
-    status.dataset.live = String(record.state === "RUNNING");
-    button.append(status);
-    button.addEventListener("click", () => selectPipeline(record.id));
-    return button;
+  if (state.listSignature !== signature) {
+    state.listSignature = signature;
+    element("pipeline-count").textContent = String(items.length);
+    const buttons = items.map(record => {
+      const button = node("button", "pipeline-item");
+      button.type = "button";
+      button.setAttribute("aria-pressed", String(record.id === state.selected));
+      button.title = record.config.name;
+      button.append(node("strong", "", record.config.name));
+      const status = node("small", "");
+      status.dataset.live = String(record.state === "RUNNING");
+      status.append(node("span", "pipeline-state", `${record.state} / ${record.config.device}`), node("span", "pipeline-fps"));
+      button.append(status);
+      button.addEventListener("click", () => selectPipeline(record.id));
+      return button;
+    });
+    element("pipeline-list").replaceChildren(...(buttons.length ? buttons : [node("p", "muted", "No pipelines")]));
+  }
+  element("pipeline-list").querySelectorAll(".pipeline-fps").forEach((item, index) => {
+    const fps = fpsForPipeline(items[index]);
+    const latency = liveLatency(items[index]);
+    item.textContent = `${fps === null ? "\u2014" : fps.toFixed(1)} FPS \u00b7 ${latency === null ? "\u2014" : latency.toFixed(1)} ms`;
+    item.title = "Decoded-frame-to-result latency, 10-second average";
   });
-  element("pipeline-list").replaceChildren(...(buttons.length ? buttons : [node("p", "muted", "No pipelines")]));
 }
 function resetPreview(message = "Waiting for image") {
   state.revision += 1;
@@ -92,7 +104,7 @@ function selectPipeline(id) {
   renderSelected();
 }
 function actionButton(action, record) {
-  const names = {start: ["play", "Start"], stop: ["square", "Stop"]};
+  const names = {start: ["play", "Start"], stop: ["square", "Stop"], remove: ["trash-2", "Remove"]};
   const [glyph, label] = names[action];
   const button = node("button", "text-button");
   button.type = "button";
@@ -116,20 +128,21 @@ function renderSelected() {
   }
   element("footer-pipeline").textContent = record?.id?.slice(0, 8) || "\u2014";
   const fps = fpsForPipeline(record);
+  const latency = liveLatency(record);
   const values = record ? [record.config.model.toUpperCase(), record.config.input_type === "rtsp" ? "RTSP" : record.config.input_type.toUpperCase(), record.config.device,
-    fps === null ? "\u2014" : fps.toFixed(1)] : ["\u2014", "\u2014", "\u2014", "\u2014"];
+    fps === null ? "\u2014" : fps.toFixed(1), latency === null ? "\u2014" : `${latency.toFixed(1)} ms`] : ["\u2014", "\u2014", "\u2014", "\u2014", "\u2014"];
   element("pipeline-parameters").querySelectorAll("dd").forEach((item, index) => { item.textContent = values[index]; });
   if (!record) { resetPreview("Select a pipeline"); return; }
   if (record.error) notify(record.error);
+  renderDetections(record);
   if (record.config.preview_mode === "none") {
     if (!element("preview").hidden || element("preview-empty").querySelector("strong").textContent !== "Preview disabled") resetPreview("Preview disabled");
-    renderDetections(record.latest, "Latest MQTT");
+    renderDetections(record);
     return;
   }
   if (!state.shownPayload && !state.previewBusy) {
     element("preview-empty").querySelector("strong").textContent = record.state === "STOPPED" ? "Pipeline stopped" : "Waiting for image";
   }
-  if (record.config.preview_mode === "split") renderDetections(record.latest, "Latest MQTT");
   queuePreview(record);
   refreshPreviewStatus();
 }
@@ -144,31 +157,56 @@ function refreshPreviewStatus() {
   element("preview-status").textContent = message;
   element("preview-status").hidden = !message;
 }
-function renderDetections(payload, source = "Displayed frame") {
-  const objects = Array.isArray(payload?.objects) ? payload.objects : [];
-  element("detection-count").textContent = String(objects.length);
-  element("detection-source").textContent = source;
-  element("detection-time").textContent = payload?.system_timestamp ? formatTime(payload.system_timestamp) : payload ? "Received" : "No results";
-  element("raw-message").textContent = payload ? JSON.stringify(payload, null, 2) : "{}";
-  const cards = objects.map((object, index) => {
-    const row = node("article", "detection");
-    const heading = node("div", "detection-title");
-    heading.append(node("strong", "", object.detection?.label || object.roi_type || `Object ${index + 1}`));
-    const confidence = object.detection?.confidence;
-    heading.append(node("span", "", typeof confidence === "number" ? `${(confidence * 100).toFixed(1)}%` : "\u2014"));
-    row.append(heading);
-    const coordinates = node("dl", "coordinates");
-    const box = bbox(object, payload.resolution);
-    const values = box ? [box[0] * payload.resolution.width, box[1] * payload.resolution.height, box[2] * payload.resolution.width, box[3] * payload.resolution.height] : [];
-    ["X", "Y", "W", "H"].forEach((label, position) => {
-      const item = node("div");
-      item.append(node("dt", "", label), node("dd", "", Number.isFinite(values[position]) ? String(Math.round(values[position])) : "\u2014"));
-      coordinates.append(item);
-    });
-    row.append(coordinates);
-    return row;
+function renderDetections(record) {
+  const history = Array.isArray(record?.detection_history) ? record.detection_history : record?.latest ? [record.latest] : [];
+  const latest = history[0];
+  element("detection-count").textContent = String(history.length);
+  element("detection-source").textContent = "Latest MQTT";
+  element("detection-time").textContent = latest?.system_timestamp ? formatTime(latest.system_timestamp) : latest ? "Received" : "No results";
+  element("raw-message").textContent = latest ? JSON.stringify(latest, null, 2) : "{}";
+  const table = node("table", "detection-table");
+  const header = node("thead"), headerRow = node("tr");
+  ["Label", "X", "Y", "W", "H", "Accuracy"].forEach(label => {
+    const cell = node("th", "", label);
+    cell.scope = "col";
+    headerRow.append(cell);
   });
-  element("detections").replaceChildren(...(cards.length ? cards : [node("p", "muted", payload ? "No objects detected" : "No detections")]));
+  header.append(headerRow);
+  table.append(header);
+  const entries = history.map(payload => {
+    const entry = node("tbody", "inference-entry");
+    entry.title = payload.system_timestamp ? formatTime(payload.system_timestamp) : "Received";
+    const objects = Array.isArray(payload.objects) ? payload.objects : [];
+    const rows = objects.map((object, index) => {
+      const row = node("tr");
+      const confidence = object.detection?.confidence;
+      const box = bbox(object, payload.resolution);
+      const values = box ? [box[0] * payload.resolution.width, box[1] * payload.resolution.height, box[2] * payload.resolution.width, box[3] * payload.resolution.height] : [];
+      const label = object.detection?.label || object.roi_type || `Object ${index + 1}`;
+      const accuracy = typeof confidence === "number" && Number.isFinite(confidence) ? `${(confidence * 100).toFixed(1)}%` : "\u2014";
+      row.append(node("td", "", label), ...[0, 1, 2, 3].map(position => node("td", "", Number.isFinite(values[position]) ? String(Math.round(values[position])) : "\u2014")), node("td", "", accuracy));
+      return row;
+    });
+    if (rows.length) entry.append(...rows);
+    else {
+      const row = node("tr"), cell = node("td", "muted", "No objects detected");
+      cell.colSpan = 6;
+      row.append(cell);
+      entry.append(row);
+    }
+    return entry;
+  });
+  if (!entries.length) {
+    const empty = node("tbody"), row = node("tr"), cell = node("td", "muted", "No detections");
+    cell.colSpan = 6;
+    row.append(cell);
+    empty.append(row);
+    entries.push(empty);
+  }
+  table.append(...entries);
+  const list = element("detections"), scroll = list.scrollTop;
+  list.replaceChildren(table);
+  list.scrollTop = scroll;
 }
 function queuePreview(record) {
   const overlay = record.config.preview_mode === "browser-overlay";
@@ -219,7 +257,6 @@ async function loadPreview() {
         context.fillStyle = "#102731";
         context.fillText(text, labelLeft + 6, labelTop + 17, labelWidth - 8);
       }
-      renderDetections(job.payload);
     }
     state.shownPayload = job.payload || {};
     state.shownSample = job.sampled;
@@ -252,9 +289,71 @@ function resourceTile(title, reading, detail, extraLabel = "") {
   if (detail || extraLabel) tile.append(node("small", "", detail || extraLabel));
   return tile;
 }
-function renderResources() {
+function renderResourceChart(reading) {
+  const chart = element("resource-chart");
+  chart.hidden = state.resourcesExpanded;
+  if (chart.hidden) return;
+  const canvas = element("resource-chart-canvas");
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  if (!width || !height) return;
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width * ratio);
+  canvas.height = Math.round(height * ratio);
+  const context = canvas.getContext("2d");
+  context.scale(ratio, ratio);
+  const now = Date.now(), left = 48, right = width - 8, top = 10, bottom = height - 24;
+  const samples = state.resourceHistory.filter(sample => sample.time >= now - 300000);
+  const values = samples.map(sample => sample.values[state.resourceMetric]).filter(Number.isFinite);
+  const maximum = reading?.unit === "%" ? Math.max(100, ...values) : Math.max(1, ...values) * 1.1;
+  const unit = reading?.unit || ({CPU: "%", GPU: "%", NPU: "%", "System memory": "GiB", Power: "W"})[state.resourceMetric];
+  element("resource-chart-title").textContent = `${state.resourceMetric} usage`;
+  element("resource-chart-current").textContent = reading ? formatReading(reading) : "Unavailable";
+  canvas.setAttribute("aria-label", `${state.resourceMetric} usage over the last five minutes, ${values.length} available samples`);
+  context.font = "10px ui-monospace, monospace";
+  context.fillStyle = "#b2c2d7";
+  context.strokeStyle = "#415977";
+  context.lineWidth = 1;
+  context.textAlign = "right";
+  for (let tick = 0; tick <= 2; tick++) {
+    const y = top + (bottom - top) * tick / 2;
+    context.beginPath(); context.moveTo(left, y); context.lineTo(right, y); context.stroke();
+    context.fillText(`${Number((maximum * (1 - tick / 2)).toFixed(1))}`, left - 6, y + 3);
+  }
+  context.textAlign = "left";
+  context.fillText(unit, 0, top + 3);
+  context.fillText("-5 min", left, height - 4);
+  context.textAlign = "right";
+  context.fillText("now", right, height - 4);
+  context.strokeStyle = "#72e4df";
+  context.lineWidth = 2;
+  context.beginPath();
+  let drawing = false;
+  for (const sample of samples) {
+    const value = sample.values[state.resourceMetric];
+    if (!Number.isFinite(value)) { drawing = false; continue; }
+    const x = left + (sample.time - (now - 300000)) / 300000 * (right - left);
+    const y = bottom - value / maximum * (bottom - top);
+    if (drawing) context.lineTo(x, y); else context.moveTo(x, y);
+    drawing = true;
+  }
+  context.stroke();
+  context.fillStyle = "#72e4df";
+  for (const sample of samples) {
+    const value = sample.values[state.resourceMetric];
+    if (!Number.isFinite(value)) continue;
+    const x = left + (sample.time - (now - 300000)) / 300000 * (right - left);
+    const y = bottom - value / maximum * (bottom - top);
+    context.beginPath(); context.arc(x, y, 2, 0, 2 * Math.PI); context.fill();
+  }
+  element("resource-chart-empty").hidden = values.length > 0;
+}
+function renderResources(sample = false) {
   const resources = resourceView(state.metrics, state.host);
   state.host = resources.host;
+  if (state.resourceHistoryHost !== resources.host) {
+    state.resourceHistoryHost = resources.host;
+    state.resourceHistory = [];
+  }
   const readings = resources.groups.flatMap(group => group.readings);
   const available = readings.filter(reading => reading.state === "ok").length;
   element("resource-status").textContent = available ? `${available} live readings` : readings.some(reading => reading.state === "stale") ? "Stale" : "Unavailable";
@@ -278,6 +377,10 @@ function renderResources() {
   const memoryTotal = memory.find(reading => reading.label === "Total");
   const memoryAvailable = memory.find(reading => reading.label === "Available");
   const power = cpu.find(reading => reading.label === "Package power");
+  const chartReadings = {CPU: cpuLoad, GPU: gpuUsage, NPU: npuUsage, "System memory": memoryUsed, Power: power};
+  if (sample || (state.metrics && !state.resourceHistory.length)) {
+    state.resourceHistory = resourceHistory(state.resourceHistory, chartReadings);
+  }
 
   const primary = [
     resourceTile("CPU", cpuLoad, "", ""),
@@ -288,6 +391,19 @@ function renderResources() {
       : "", ""),
     resourceTile("Power", power, "", "")
   ];
+  const focusedMetric = document.activeElement?.dataset.resourceMetric;
+  primary.forEach((tile, index) => {
+    const name = Object.keys(chartReadings)[index];
+    tile.setAttribute("role", "button");
+    tile.setAttribute("tabindex", "0");
+    tile.setAttribute("aria-pressed", String(name === state.resourceMetric));
+    tile.dataset.resourceMetric = name;
+    const select = () => { state.resourceMetric = name; renderResources(); };
+    tile.addEventListener("click", select);
+    tile.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); select(); }
+    });
+  });
 
   const primaryLabels = new Set(["User", "System", "Idle", "Compute", "Render", "Video", "Copy",
     "Utilization", "Used", "Total", "Available", "Package power"]);
@@ -313,10 +429,14 @@ function renderResources() {
     return tile;
   }) : [];
   grid.replaceChildren(...primary, ...detailHeader, ...details);
+  if (focusedMetric) grid.querySelector(`[data-resource-metric="${focusedMetric}"]`)?.focus({preventScroll: true});
+  renderResourceChart(chartReadings[state.resourceMetric]);
 }
 function applyEvent(event, data) {
   if (event === "snapshot") {
     const previous = selected();
+    state.snapshotReceived = Date.now();
+    state.latencyExpired = false;
     state.pipelines = new Map((data.pipelines || []).map(record => [record.id, record]));
     if (!state.pipelines.has(state.selected)) {
       state.selected = state.pipelines.keys().next().value || null;
@@ -324,6 +444,8 @@ function applyEvent(event, data) {
     } else if (previous?.run_id !== selected()?.run_id) resetPreview();
     state.services = data.services || {};
     state.devices = availableDevices(data);
+    state.cameras = Array.isArray(data.cameras) ? data.cameras : [];
+    updateCameraOptions();
     renderPipelines(); renderSelected(); renderResources(); renderHealth();
   } else if (event === "pipeline") {
     const previous = state.pipelines.get(data.id);
@@ -340,6 +462,7 @@ function applyEvent(event, data) {
     if (!record || record.run_id !== data.run_id) return;
     record.latest = data.payload;
     record.received = data.received;
+    record.detection_history = data.history;
     if (data.id === state.selected) renderSelected();
   } else if (event === "health") {
     state.services = data.services || state.services;
@@ -354,7 +477,7 @@ async function streamUpdates(signal) {
       const response = await fetch("/api/events", {signal, cache: "no-store"});
       if (!response.ok) throw new Error("Event stream unavailable");
       state.connected = true;
-      renderHealth(); renderSelected();
+      renderHealth(); renderPipelines(); renderSelected();
       const reader = response.body.getReader(), decoder = new TextDecoder();
       const feed = eventParser(applyEvent);
       try {
@@ -366,7 +489,7 @@ async function streamUpdates(signal) {
       } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
     } catch (error) { if (signal.aborted) return; }
     state.connected = false;
-    renderHealth(); renderSelected();
+    renderHealth(); renderPipelines(); renderSelected();
     await new Promise(resolve => {
       const timeout = setTimeout(finish, 1500);
       function finish() { clearTimeout(timeout); signal.removeEventListener("abort", finish); resolve(); }
@@ -379,7 +502,7 @@ async function lifecycle(id, action) {
   renderSelected();
   try {
     const record = await api(`/api/pipelines/${id}/${action}`, {method: "POST"});
-    if (action === "stop" && record.state === "ABORTED") applyEvent("removed", {id: record.id});
+    if (action === "remove" || (action === "stop" && record.state === "ABORTED")) applyEvent("removed", {id: record.id});
     else applyEvent("pipeline", record);
     if (action === "start") selectPipeline(record.id);
     notify("");
@@ -388,12 +511,89 @@ async function lifecycle(id, action) {
 }
 function updateInputOptions() {
   const form = element("pipeline-form"), input = form.elements.input_type.value;
-  const live = input === "rtsp", overlay = form.querySelector('[value="browser-overlay"]');
-  element("rtsp-field").hidden = !live;
-  form.elements.rtsp_uri.required = live;
+  const live = ["rtsp", "usb"].includes(input), overlay = form.querySelector('[value="browser-overlay"]');
+  element("rtsp-field").hidden = input !== "rtsp";
+  form.elements.rtsp_uri.required = input === "rtsp";
   form.elements.input_framerate.disabled = live;
+  for (const id of ["usb-device-field", "usb-backend-field", "usb-format-field", "usb-resolution-field", "usb-framerate-field", "usb-mode-status"]) element(id).hidden = input !== "usb";
+  form.elements.usb_device.disabled = input !== "usb" || !state.cameras.length;
+  form.elements.usb_backend.disabled = input !== "usb";
+  if (input === "usb" && form.elements.usb_device.value && state.cameraModeDevice !== form.elements.usb_device.value) {
+    void loadCameraModes(form.elements.usb_device.value);
+  }
+  renderCameraModes();
   overlay.disabled = !["original", "4k"].includes(input);
   if (overlay.disabled && overlay.checked) form.querySelector('[value="split"]').checked = true;
+}
+function renderCameraModes() {
+  const form = element("pipeline-form"), active = form.elements.input_type.value === "usb";
+  const format = form.elements.usb_format, resolution = form.elements.usb_resolution, rate = form.elements.usb_framerate;
+  const label = {mjpeg: "MJPEG", yuyv: "Raw YUYV", nv12: "Raw NV12"};
+  function populate(select, values, names = {}, preferred = "") {
+    const previous = select.value;
+    const signature = JSON.stringify(values);
+    if (select.dataset.signature !== signature) {
+      select.replaceChildren(...values.map(value => new Option(names[value] || value, value)));
+      if (values.includes(previous)) select.value = previous;
+      else if (values.includes(preferred)) select.value = preferred;
+      select.dataset.signature = signature;
+    }
+    select.disabled = !active || !values.length;
+  }
+  const options = cameraModeOptions(state.cameraModes, format.value, resolution.value);
+  populate(format, options.formats, label, "mjpeg");
+  const resolutions = cameraModeOptions(state.cameraModes, format.value, resolution.value).resolutions;
+  populate(resolution, resolutions, {}, "640x480");
+  const rates = cameraModeOptions(state.cameraModes, format.value, resolution.value).rates;
+  const rateLabels = Object.fromEntries(rates.map(value => {
+    const [numerator, denominator] = value.split("/").map(Number);
+    return [value, `${numerator / denominator} fps`];
+  }));
+  populate(rate, rates, rateLabels, "30/1");
+  element("usb-mode-status").textContent = state.cameraModeStatus || (rates.length ? "" : "No supported camera modes");
+  form.querySelector('[type="submit"]').disabled = form.dataset.submitting === "true" || !form.elements.device.value || (active && !rates.length);
+}
+async function loadCameraModes(device) {
+  const revision = ++state.cameraModeRevision;
+  state.cameraModeDevice = device;
+  state.cameraModes = [];
+  state.cameraModeStatus = "Loading camera modes";
+  renderCameraModes();
+  try {
+    const result = await api(`/api/cameras/${encodeURIComponent(device.split("/").at(-1))}/modes`);
+    if (revision !== state.cameraModeRevision) return;
+    state.cameraModes = Array.isArray(result.modes) ? result.modes : [];
+    state.cameraModeStatus = "";
+  } catch (error) {
+    if (revision !== state.cameraModeRevision) return;
+    state.cameraModeStatus = "Camera modes unavailable";
+  }
+  renderCameraModes();
+}
+function updateCameraOptions() {
+  const form = element("pipeline-form"), input = form.elements.input_type;
+  const option = input.querySelector('option[value="usb"]'), select = form.elements.usb_device;
+  const previous = select.value;
+  if (state.cameraModeDevice && !state.cameras.some(camera => camera.id === state.cameraModeDevice)) {
+    state.cameraModeRevision += 1;
+    state.cameraModeDevice = "";
+    state.cameraModes = [];
+    state.cameraModeStatus = "";
+  }
+  option.hidden = state.cameras.length === 0;
+  option.disabled = option.hidden;
+  const signature = JSON.stringify(state.cameras);
+  if (select.dataset.signature !== signature) {
+    select.replaceChildren(...state.cameras.map(camera => new Option(`${camera.name} (${camera.id})`, camera.id)));
+    if (state.cameras.some(camera => camera.id === previous)) select.value = previous;
+    else if (previous && state.cameras.length) {
+      select.prepend(new Option("Select a camera", ""));
+      select.value = "";
+    }
+    select.dataset.signature = signature;
+  }
+  if (option.disabled && input.value === "usb") input.value = "4k";
+  updateInputOptions();
 }
 const helpTooltip = node("div", "field-tooltip");
 helpTooltip.id = "field-tooltip";
@@ -459,7 +659,7 @@ element("new-pipeline").addEventListener("click", () => {
   if (!state.connected) { void connect(); return; }
   element("pipeline-error").hidden = true;
   updateDeviceOptions();
-  updateInputOptions();
+  updateCameraOptions();
   element("pipeline-dialog").showModal();
 });
 function updateDeviceOptions() {
@@ -474,6 +674,9 @@ function updateDeviceOptions() {
 }
 updateDeviceOptions();
 element("pipeline-form").elements.input_type.addEventListener("change", updateInputOptions);
+element("pipeline-form").elements.usb_device.addEventListener("change", updateInputOptions);
+element("pipeline-form").elements.usb_format.addEventListener("change", renderCameraModes);
+element("pipeline-form").elements.usb_resolution.addEventListener("change", renderCameraModes);
 element("pipeline-form").elements.confidence.addEventListener("input", event => { element("confidence-value").textContent = Number(event.target.value).toFixed(2); });
 element("pipeline-form").addEventListener("submit", async event => {
   event.preventDefault();
@@ -481,7 +684,8 @@ element("pipeline-form").addEventListener("submit", async event => {
   const body = Object.fromEntries(new FormData(form));
   body.confidence = Number(body.confidence);
   if (body.input_type !== "rtsp") body.rtsp_uri = "";
-  else body.input_framerate = "unlimited";
+  if (["rtsp", "usb"].includes(body.input_type)) body.input_framerate = "unlimited";
+  form.dataset.submitting = "true";
   submit.disabled = true;
   try {
     const record = await api("/api/pipelines", {method: "POST", body: JSON.stringify({config: body})});
@@ -491,9 +695,16 @@ element("pipeline-form").addEventListener("submit", async event => {
   } catch (error) {
     element("pipeline-error").textContent = error.message;
     element("pipeline-error").hidden = false;
-  } finally { submit.disabled = false; }
+  } finally { form.dataset.submitting = "false"; renderCameraModes(); }
 });
 const resourceExpand = element("resource-expand");
 resourceExpand.addEventListener("click", () => { state.resourcesExpanded = !state.resourcesExpanded; renderResources(); });
-setInterval(() => { renderResources(); refreshPreviewStatus(); }, 2000);
+setInterval(() => {
+  renderResources(true); refreshPreviewStatus();
+  if (state.snapshotReceived && !state.latencyExpired && Date.now() - state.snapshotReceived >= 5000) {
+    state.latencyExpired = true;
+    renderPipelines(); renderSelected();
+  }
+}, 2000);
+window.addEventListener("resize", () => renderResources());
 renderHealth(); renderResources(); void connect();

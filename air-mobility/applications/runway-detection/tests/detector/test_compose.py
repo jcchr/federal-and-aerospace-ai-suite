@@ -3,13 +3,14 @@
 # Test Compose configuration, overlays, and launcher commands.
 
 import json
+import importlib.util
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -17,6 +18,15 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @unittest.skipUnless(shutil.which("docker"), "Docker Compose is required")
 class ComposeTests(unittest.TestCase):
+    def test_detector_network_is_shared_and_supports_custom_name(self):
+        command = ["docker", "compose", "--project-directory", str(ROOT), "--env-file", os.devnull,
+                   "-f", str(ROOT / "compose/detector.yaml"), "config", "--format", "json"]
+        environment = {**os.environ, "DETECTOR_NETWORK": "custom-detector-network"}
+        result = subprocess.run(command, env=environment, check=True, capture_output=True, text=True)
+        network = json.loads(result.stdout)["networks"]["default"]
+        self.assertEqual(network["name"], "custom-detector-network")
+        self.assertTrue(network["external"])
+
     def config(self, *files, overrides=None):
         """Resolve Compose files without starting services and return their configuration."""
         command = ["docker", "compose", "--project-directory", ".", "--env-file", os.devnull]
@@ -84,6 +94,46 @@ class ComposeTests(unittest.TestCase):
         services = self.config("detector.yaml", overrides={"DEVICE": "GPU"})
         self.assertEqual(services["dlsps"]["environment"]["DEVICE"], "GPU")
         self.assertEqual(services["pipeline-starter"]["environment"]["DEVICE"], "GPU")
+
+    def test_usb_overlay_exposes_only_the_selected_camera_to_dlsps(self):
+        spec = importlib.util.spec_from_file_location("usb_devices", ROOT / "detector_scripts/usb_devices.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        camera = MagicMock()
+        camera.name = "video2"
+        camera.is_symlink.return_value = False
+        camera.stat.return_value.st_mode = 0o20660
+        camera.stat.return_value.st_rdev = os.makedev(81, 2)
+        camera.stat.return_value.st_gid = 44
+        second = MagicMock()
+        second.name = "video0"
+        second.is_symlink.return_value = False
+        second.stat.return_value.st_mode = 0o20660
+        second.stat.return_value.st_rdev = os.makedev(81, 0)
+        second.stat.return_value.st_gid = 45
+        unrelated = MagicMock()
+        unrelated.name = "video3"
+        unrelated.is_symlink.return_value = False
+        unrelated.stat.return_value.st_mode = 0o20660
+        unrelated.stat.return_value.st_rdev = os.makedev(1, 3)
+        directory = MagicMock()
+        directory.glob.return_value = [camera, second, unrelated]
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".json") as overlay:
+            json.dump(module.camera_overlay(directory), overlay)
+            overlay.flush()
+            services = self.config("detector.yaml", "detector.control-adapter.yaml", overlay.name,
+                                   overrides={"INPUT_TYPE": "usb", "USB_DEVICE": "/dev/video2"})
+        self.assertEqual(services["pipeline-starter"]["environment"]["INPUT_TYPE"], "usb")
+        self.assertEqual([device["source"] for device in services["dlsps"]["devices"]], ["/dev/video0", "/dev/video2"])
+        self.assertEqual(services["dlsps"]["devices"][1]["target"], "/dev/video2")
+        self.assertIn("44", services["dlsps"]["group_add"])
+        self.assertIn("45", services["dlsps"]["group_add"])
+        self.assertEqual(services["control-adapter"]["devices"][1]["target"], "/dev/video2")
+        self.assertEqual(services["camera-capture"]["devices"][1]["target"], "/dev/video2")
+        self.assertIn("44", services["camera-capture"]["group_add"])
+        self.assertNotIn("devices", services["pipeline-starter"])
+        directory.glob.return_value = [unrelated]
+        self.assertEqual(module.camera_overlay(directory), {})
 
     def test_external_mqtt_overlay_exposes_host_gateway(self):
         services = self.config("detector.yaml", "detector.mqtt-external.yaml",
@@ -163,6 +213,37 @@ class ComposeTests(unittest.TestCase):
         self.assertNotIn("MQTT_PASSWORD_FILE", starter["environment"])
 
 class LauncherTests(unittest.TestCase):
+    def test_control_and_detector_reuse_shared_network_in_either_order(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            docker = root / "docker"
+            docker.write_text(
+                "#!/usr/bin/env bash\n"
+                "printf '%s\\n' \"$*\" >> \"$TEST_LOG\"\n"
+                "if [[ $1 == network && $2 == inspect ]]; then [[ -f $TEST_NETWORK ]]; exit; fi\n"
+                "if [[ $1 == network && $2 == create ]]; then touch \"$TEST_NETWORK\"; exit; fi\n"
+                "if [[ $* == *'config --format json'* ]]; then "
+                "printf '{\"networks\":{\"default\":{\"name\":\"%s\"},\"detector\":{\"name\":\"%s\"}}}\\n' \"$DETECTOR_NETWORK\" \"$DETECTOR_NETWORK\"; fi\n"
+                "if [[ $* == *'config --images'* ]]; then printf 'example/image\\n'; fi\n"
+                "if [[ $1 == image && $2 == inspect ]]; then printf 'LD_LIBRARY_PATH=/existing\\n'; fi\n")
+            docker.chmod(0o755)
+            environment = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TEST_LOG": str(root / "log"),
+                           "TEST_NETWORK": str(root / "network"), "DETECTOR_NETWORK": "custom-detector-network",
+                           "ENV_FILE": os.devnull, "MODEL_DIR": str(root / "models"), "IMAGE_DIR": str(root / "images"),
+                           "INPUT_TYPE": "4k", "USB_CAMERA_DEVICE": "", "METRICS_ENABLED": "false"}
+            for name in ("DETECTOR_URL", "MQTT_HOST", "MQTT_USERNAME", "MQTT_PASSWORD_FILE", "MQTT_CONFIG_FILE"):
+                environment.pop(name, None)
+            control = ["make", "-s", "-C", str(ROOT / "control_app"), "run"]
+            detector = ["bash", str(ROOT / "detector_scripts/compose.sh"), "adapter"]
+            for first, second in ((control, detector), (detector, control)):
+                (root / "network").unlink(missing_ok=True)
+                (root / "log").unlink(missing_ok=True)
+                subprocess.run(first, env=environment, check=True, capture_output=True, text=True)
+                subprocess.run(second, env=environment, check=True, capture_output=True, text=True)
+                log = (root / "log").read_text()
+                self.assertEqual(log.count("network create custom-detector-network"), 1)
+                self.assertGreaterEqual(log.count("network inspect custom-detector-network"), 2)
+
     def test_docker_wrapper_refreshes_stale_group_and_preserves_arguments(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -171,6 +252,7 @@ class LauncherTests(unittest.TestCase):
                               "if [[ $1 == info ]]; then [[ ${TEST_DOCKER_READY:-} == yes || ${TEST_REFRESHED:-} == yes ]]; exit; fi\n"
                               "printf '%s\\n' \"$@\" > \"$TEST_LOG\"\n"
                               "if [[ $* == *'config --images'* ]]; then printf 'example/image\\n'; fi\n"
+                              "if [[ $* == *'config --format json'* ]]; then printf '%s\\n' '{\"networks\":{\"default\":{\"name\":\"runway-detector_default\"}}}'; fi\n"
                               "if [[ $1 == image && $2 == inspect ]]; then printf 'LD_LIBRARY_PATH=/existing\\n'; fi\n")
             docker.chmod(0o755)
             identity = root / "id"
@@ -236,19 +318,19 @@ class LauncherTests(unittest.TestCase):
             docker = root / "docker"
             docker.write_text("#!/usr/bin/env bash\nprintf '%s|%s\\n' \"$*\" \"${WSL_LD_LIBRARY_PATH:-}\" >> \"$TEST_LOG\"\n"
                               "if [[ $* == *'config --images dlsps'* ]]; then printf 'example/image\\n'; fi\n"
+                              "if [[ $* == *'config --format json'* ]]; then printf '%s\\n' '{\"networks\":{\"default\":{\"name\":\"runway-detector_default\"}}}'; fi\n"
                               "if [[ $1 == image && $2 == inspect ]]; then printf 'LD_LIBRARY_PATH=/existing\\n'; fi\n")
             docker.chmod(0o755)
             env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TEST_LOG": str(root / "log"),
-                   "MODEL_DIR": str(root / "models"), "IMAGE_DIR": str(root / "images")}
-            env.pop("METRICS_ENABLED", None)
-            env.pop("MOSQUITTO_ENABLED", None)
-            for name in ("MQTT_HOST", "MQTT_USERNAME", "MQTT_PASSWORD_FILE", "MQTT_CONFIG_FILE"):
+                     "MODEL_DIR": str(root / "models"), "IMAGE_DIR": str(root / "images"), "ENV_FILE": os.devnull}
+            for name in ("METRICS_ENABLED", "MOSQUITTO_ENABLED", "USB_CAMERA_DEVICE", "INPUT_TYPE",
+                                                 "MQTT_HOST", "MQTT_USERNAME", "MQTT_PASSWORD_FILE", "MQTT_CONFIG_FILE"):
                 env.pop(name, None)
             command = ["bash", str(ROOT / "detector_scripts" / "compose.sh"), "run"]
             subprocess.run(command, env=env, check=True, capture_output=True, text=True)
             log = (root / "log").read_text()
             self.assertIn("compose --project-name runway-detector --project-directory . --env-file /dev/null -f compose/detector.yaml -f compose/detector.control-adapter.yaml", log)
-            self.assertIn("up -d --no-build --pull never --remove-orphans dlsps control-adapter metrics-manager mosquitto pipeline-starter", log)
+            self.assertIn("up -d --no-build --pull never --remove-orphans dlsps control-adapter camera-capture metrics-manager mosquitto pipeline-starter", log)
             if (Path("/dev/dxg").is_char_device() and Path("/usr/lib/wsl/lib").is_dir() and
                     Path("/usr/lib/wsl/drivers").is_dir() and "microsoft" in Path("/proc/sys/kernel/osrelease").read_text().lower()):
                 self.assertIn("detector.wsl.yaml", log)
@@ -258,10 +340,17 @@ class LauncherTests(unittest.TestCase):
             subprocess.run(command, env=env, check=True, capture_output=True, text=True)
             log = (root / "log").read_text()
             self.assertIn("stop metrics-manager mosquitto pipeline-starter", log)
-            self.assertIn("up -d --no-build --pull never --remove-orphans dlsps control-adapter|", log)
+            self.assertIn("up -d --no-build --pull never --remove-orphans dlsps control-adapter camera-capture|", log)
             self.assertNotIn("pull\n", log)
             env["METRICS_ENABLED"] = "invalid"
             self.assertNotEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
+
+    def test_usb_device_path_must_be_a_video_device(self):
+        env = {**os.environ, "USB_CAMERA_DEVICE": "/dev/null", "ENV_FILE": os.devnull}
+        result = subprocess.run(["bash", str(ROOT / "detector_scripts" / "compose.sh"), "run"],
+                                env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("USB_CAMERA_DEVICE must identify", result.stderr)
 
     def test_external_mqtt_runs_starter_without_local_broker(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -269,6 +358,7 @@ class LauncherTests(unittest.TestCase):
             docker = root / "docker"
             docker.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$TEST_LOG\"\n"
                               "if [[ $* == *'config --images dlsps'* ]]; then printf 'example/image\\n'; fi\n"
+                              "if [[ $* == *'config --format json'* ]]; then printf '%s\\n' '{\"networks\":{\"default\":{\"name\":\"runway-detector_default\"}}}'; fi\n"
                               "if [[ $1 == image && $2 == inspect ]]; then printf 'LD_LIBRARY_PATH=/existing\\n'; fi\n")
             docker.chmod(0o755)
             env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TEST_LOG": str(root / "log"),
@@ -281,7 +371,7 @@ class LauncherTests(unittest.TestCase):
             log = (root / "log").read_text()
             self.assertIn("detector.mqtt-external.yaml", log)
             self.assertIn("stop metrics-manager mosquitto", log)
-            self.assertIn("up -d --no-build --pull never --remove-orphans dlsps control-adapter pipeline-starter", log)
+            self.assertIn("up -d --no-build --pull never --remove-orphans dlsps control-adapter camera-capture pipeline-starter", log)
             subprocess.run(["bash", str(ROOT / "detector_scripts" / "compose.sh"), "stop"], env=env,
                            check=True, capture_output=True, text=True)
             self.assertIn("down --remove-orphans", (root / "log").read_text())

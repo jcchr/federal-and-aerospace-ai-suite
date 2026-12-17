@@ -11,6 +11,17 @@ case ${1:-} in
   run|adapter)
     export HOST_UID=$(id -u)
     export HOST_GID=$(id -g)
+    export USB_DEVICE=${USB_CAMERA_DEVICE:-/dev/video0}
+    if [[ ${INPUT_TYPE:-4k} == usb || -n ${USB_CAMERA_DEVICE:-} ]]; then
+      if [[ ! $USB_DEVICE =~ ^/dev/video(0|[1-9][0-9]{0,3})$ || ! -c $USB_DEVICE ]]; then
+        printf 'USB_CAMERA_DEVICE must identify an available /dev/videoN character device\n' >&2
+        exit 1
+      fi
+    fi
+    camera_overlay=$(mktemp "${TMPDIR:-/tmp}/runway-usb.XXXXXXXX.json")
+    trap 'rm -f -- "$camera_overlay"' EXIT
+    python3 detector_scripts/usb_devices.py > "$camera_overlay"
+    if [[ $(<"$camera_overlay") != '{}' ]]; then compose+=(-f "$camera_overlay"); fi
     external_mqtt=false
     if [[ -n ${MQTT_HOST:-} || -n ${MQTT_USERNAME:-} || -n ${MQTT_PASSWORD_FILE:-} || -n ${MQTT_CONFIG_FILE:-} ]]; then
       export MQTT_HOST=${MQTT_HOST:-}
@@ -20,7 +31,7 @@ case ${1:-} in
       external_mqtt=true
       compose+=(-f compose/detector.mqtt-external.yaml)
     fi
-    services=(dlsps control-adapter)
+    services=(dlsps control-adapter camera-capture)
     disabled=()
     for service in metrics mosquitto; do
       if [[ $service == metrics ]]; then
@@ -96,8 +107,13 @@ case ${1:-} in
     fi
     mkdir -p -- "${MODEL_DIR:-./data/models}" "${IMAGE_DIR:-./data/images}"
     if [[ $1 == adapter ]]; then
-      services=(dlsps control-adapter)
+      services=(dlsps control-adapter camera-capture)
       disabled=()
+    fi
+    network=$("${compose[@]}" config --format json | python3 -c 'import json, sys; print(json.load(sys.stdin)["networks"]["default"]["name"])')
+    if ! bash detector_scripts/docker.sh network inspect "$network" >/dev/null 2>&1; then
+      bash detector_scripts/docker.sh network create "$network" >/dev/null || \
+        bash detector_scripts/docker.sh network inspect "$network" >/dev/null
     fi
     if ((${#disabled[@]})); then
       "${compose[@]}" stop "${disabled[@]}"

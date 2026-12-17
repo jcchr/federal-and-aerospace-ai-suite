@@ -22,7 +22,8 @@ run:
 	@detector_url="$${DETECTOR_URL:-}"; \
 	  if [ -z "$$detector_url" ] && [ -f "$(ENV_FILE)" ] && [ "$(ENV_FILE)" != /dev/null ]; then detector_url=$$(awk -F= '$$1 == "DETECTOR_URL" { value=substr($$0,index($$0,"=")+1) } END { print value }' "$(ENV_FILE)"); fi; \
 	  if [ -z "$$detector_url" ]; then \
-	    docker network inspect runway-detector_default >/dev/null 2>&1 || docker network create runway-detector_default; \
+	    network=$$(docker compose --project-name control-app --project-directory "$(ROOT)" --env-file "$(ENV_FILE)" -f "$(ROOT)/compose/control.yaml" -f "$(ROOT)/compose/control.detector-network.yaml" config --format json | python3 -c 'import json, sys; print(json.load(sys.stdin)["networks"]["detector"]["name"])') || exit; \
+	    docker network inspect "$$network" >/dev/null 2>&1 || { docker network create "$$network" >/dev/null || docker network inspect "$$network" >/dev/null; } || exit; \
 	    docker compose --project-name control-app --project-directory "$(ROOT)" --env-file "$(ENV_FILE)" -f "$(ROOT)/compose/control.yaml" -f "$(ROOT)/compose/control.detector-network.yaml" up -d --no-build; \
 	  else \
 	    docker compose --project-name control-app --project-directory "$(ROOT)" --env-file "$(ENV_FILE)" -f "$(ROOT)/compose/control.yaml" up -d --no-build; \

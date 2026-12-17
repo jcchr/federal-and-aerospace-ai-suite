@@ -7,8 +7,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>Runway Control</title>
-  <link rel="stylesheet" href="/static/style.css?v=20">
-  <script type="module" src="/static/app.mjs?v=24"></script>
+  <link rel="stylesheet" href="/static/style.css?v=26">
+  <script type="module" src="/static/app.mjs?v=34"></script>
 </head>
 <body>
   <header class="topbar">
@@ -24,7 +24,7 @@
     <section class="workspace" aria-label="Selected pipeline">
       <div class="preview-column">
         <div class="section-heading"><div><h2 id="selected-name"><span class="heading-icon" data-icon="camera" aria-hidden="true"></span><span>No pipeline selected</span></h2><span id="selected-state" class="state-tag">&#8212;</span></div><div id="pipeline-actions" class="actions"></div></div>
-        <dl id="pipeline-parameters" class="parameters"><div><dt>Model</dt><dd>&#8212;</dd></div><div><dt>Input</dt><dd>&#8212;</dd></div><div><dt>Device</dt><dd>&#8212;</dd></div><div><dt>FPS</dt><dd>&#8212;</dd></div></dl>
+        <dl id="pipeline-parameters" class="parameters"><div><dt>Model</dt><dd>&#8212;</dd></div><div><dt>Input</dt><dd>&#8212;</dd></div><div><dt>Device</dt><dd>&#8212;</dd></div><div title="Measured detector throughput, not preview frame rate"><dt>Inference FPS</dt><dd>&#8212;</dd></div><div title="Decoded-frame-to-result latency, 10-second average"><dt>Latency</dt><dd>&#8212;</dd></div></dl>
         <div class="preview-stage" id="preview-stage"><canvas id="preview" aria-label="Pipeline image and detected bounding boxes" hidden></canvas><div id="preview-empty" class="preview-empty"><span data-icon="scan-line" aria-hidden="true"></span><strong>Select a pipeline</strong></div><span id="preview-status" class="preview-status" hidden></span></div>
         <div class="frame-bar"><span id="frame-name">&#8212;</span><span id="frame-time">&#8212;</span></div>
       </div>
@@ -35,7 +35,7 @@
         <details id="raw-details"><summary>Raw message</summary><pre id="raw-message">{}</pre></details>
       </aside>
     </section>
-    <section class="resources" aria-labelledby="resources-title"><div class="section-heading"><h2 id="resources-title"><span class="heading-icon" data-icon="gauge" aria-hidden="true"></span>Resources</h2><div class="resource-heading"><span id="resource-status">Unavailable</span><button id="resource-expand" class="quiet resource-expand" type="button" aria-expanded="false">2 more readings <span aria-hidden="true">+</span></button></div></div><div id="resource-grid" class="resource-grid"></div></section>
+    <section class="resources" aria-labelledby="resources-title"><div class="section-heading"><h2 id="resources-title"><span class="heading-icon" data-icon="gauge" aria-hidden="true"></span>Resources</h2><div class="resource-heading"><span id="resource-status">Unavailable</span><button id="resource-expand" class="quiet resource-expand" type="button" aria-expanded="false">2 more readings <span aria-hidden="true">+</span></button></div></div><div id="resource-grid" class="resource-grid"></div><div id="resource-chart" class="resource-chart"><div class="resource-chart-heading"><h3 id="resource-chart-title">CPU usage</h3><span id="resource-chart-current">Unavailable</span></div><div class="resource-chart-plot"><canvas id="resource-chart-canvas" role="img"></canvas><span id="resource-chart-empty">No live data yet</span></div></div></section>
   </main>
   <footer><span>RUNWAY DETECTOR <span id="footer-pipeline">&#8212;</span></span><span id="last-update">No live data</span></footer>
   <dialog id="pipeline-dialog" aria-labelledby="pipeline-title"><form id="pipeline-form"><div class="dialog-heading"><h2 id="pipeline-title">New pipeline</h2><button class="icon" type="button" data-close="pipeline-dialog" aria-label="Close" title="Close"><span data-icon="x"></span></button></div>
@@ -43,9 +43,15 @@
       <label class="full"><span class="field-title">Name<button type="button" class="field-help" data-tooltip="Unique operator label for this saved pipeline. 1–64 characters." aria-label="Name help">i</button></span><input name="name" required maxlength="64" value="Runway"></label>
       <label><span class="field-title">Model<button type="button" class="field-help" data-tooltip="Detection model and weights: yolo26 or yolo11." aria-label="Model help">i</button></span><select name="model"><option value="yolo26">YOLO26</option><option value="yolo11">YOLO11</option></select></label>
       <label><span class="field-title">Device<button type="button" class="field-help" data-tooltip="OpenVINO device reported by DLSPS. Only currently available devices are offered." aria-label="Device help">i</button></span><select name="device"><option value="">Discovering…</option></select></label>
-      <label><span class="field-title">Input<button type="button" class="field-help" data-tooltip="Source type: 4k or original image sequence, local video, or an RTSP stream." aria-label="Input help">i</button></span><select name="input_type"><option value="4k">4K images</option><option value="original">Original images</option><option value="video">Video</option><option value="rtsp">RTSP stream</option></select></label>
+      <label><span class="field-title">Input<button type="button" class="field-help" data-tooltip="Source type: 4k or original image sequence, local video, RTSP stream, or an available USB camera." aria-label="Input help">i</button></span><select name="input_type"><option value="4k">4K images</option><option value="original">Original images</option><option value="video">Video</option><option value="rtsp">RTSP stream</option><option value="usb" hidden disabled>USB camera</option></select></label>
       <label><span class="field-title">Frame rate<button type="button" class="field-help" data-tooltip="Playback pace. Use unlimited for no pacing or a fraction such as 1/1 or 30/1." aria-label="Frame rate help">i</button></span><select name="input_framerate"><option value="unlimited">Unlimited</option><option value="1/1">1 fps</option><option value="5/1">5 fps</option><option value="15/1">15 fps</option><option value="30/1">30 fps</option></select></label>
       <label class="full" id="rtsp-field" hidden><span class="field-title">RTSP URI<button type="button" class="field-help" data-tooltip="Credential-free rtsp:// or rtsps:// stream URL reachable from DLSPS." aria-label="RTSP URI help">i</button></span><input name="rtsp_uri" type="url" placeholder="rtsp://camera/stream" autocomplete="off"></label>
+      <label class="full" id="usb-device-field" hidden><span class="field-title">Camera</span><select name="usb_device" required disabled></select></label>
+      <label id="usb-backend-field" hidden><span class="field-title">Capture</span><select name="usb_backend"><option value="gstreamer">GStreamer</option><option value="ffmpeg">FFmpeg</option></select></label>
+      <label id="usb-format-field" hidden><span class="field-title">Camera format</span><select name="usb_format" required></select></label>
+      <label id="usb-resolution-field" hidden><span class="field-title">Camera resolution</span><select name="usb_resolution" required></select></label>
+      <label id="usb-framerate-field" hidden><span class="field-title">Camera frame rate</span><select name="usb_framerate" required></select></label>
+      <p class="full muted" id="usb-mode-status" role="status" hidden></p>
       <label class="full"><span class="field-title">Confidence<button type="button" class="field-help" data-tooltip="Minimum detection score from 0.00 to 1.00. Lower values find more detections but may add false positives." aria-label="Confidence help">i</button></span><span class="range-row"><input name="confidence" type="range" min="0" max="1" step="0.01" value="0.25"><output id="confidence-value">0.25</output></span></label>
     </div>
     <fieldset class="mode-options"><legend><span class="field-title">Preview mode<button type="button" class="field-help" data-tooltip="Browser overlay draws boxes in the UI, pipeline split adds previews from DLSPS, and none disables preview." aria-label="Preview mode help">i</button></span></legend><label><input type="radio" name="preview_mode" value="browser-overlay" checked><span>Browser overlay</span></label><label><input type="radio" name="preview_mode" value="split"><span>Pipeline split</span></label><label><input type="radio" name="preview_mode" value="none"><span>No display</span></label></fieldset><p id="pipeline-error" class="form-error" role="alert" hidden></p><div class="dialog-actions"><button type="button" data-close="pipeline-dialog">Cancel</button><button type="submit" class="primary">Start pipeline</button></div>

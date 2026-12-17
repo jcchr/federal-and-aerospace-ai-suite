@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1040" viewBox="0 0 1440 1040" role="img" aria-labelledby="title description">
   <title id="title">Runway Detection Application Architecture</title>
-  <desc id="description">Prepared image sequences, video, or RTSP feed the detector pipeline. A detector-side adapter connects the control service to DLSPS, Metrics Manager, and source or preview images. Detections flow over the local MQTT broker to the control service. Operators manage pipelines and view results in the browser UI. The control service may run on the detector host or a separate host.</desc>
+  <desc id="description">Prepared image sequences, video, RTSP, or on-demand USB camera capture feed the detector pipeline. A detector-side adapter connects the control service to DLSPS, camera capture, Metrics Manager, and source or preview images. Detections flow over the local MQTT broker to the control service. Operators manage pipelines and view results in the browser UI. The control service may run on the detector host or a separate host.</desc>
   <defs>
     <marker id="video-arrow" viewBox="0 0 10 10" refX="0" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#5fd4e8"/></marker>
     <marker id="mqtt-arrow" viewBox="0 0 10 10" refX="0" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#c3a6ff"/></marker>
@@ -27,6 +27,7 @@
       .rest { stroke: #7fb2ff; }
       .files { stroke: #f4c779; }
       .metrics { stroke: #8be0b5; }
+      .dotted-edge { stroke-dasharray: 1 7; }
       .optional-edge { stroke-dasharray: 6 6; }
       .legend { fill: #a9bcd3; font-size: 13px; }
     </style>
@@ -56,9 +57,17 @@
   </g>
 
   <g>
+    <path d="M950 292V640H1020V675" class="edge rest dotted-edge" marker-end="url(#rest-arrow)"/>
+  </g>
+
+  <g>
     <rect x="395" y="200" width="220" height="92" rx="8" class="box app"/>
     <text x="413" y="233" class="node-title">Pipeline starter</text>
     <text x="413" y="261" class="node-desc">Configures and starts inference</text>
+
+    <rect x="650" y="200" width="330" height="92" rx="8" class="box app"/>
+    <text x="672" y="233" class="node-title">Camera capture</text>
+    <text x="672" y="261" class="node-desc">On-demand USB stream for the adapter</text>
 
     <rect x="650" y="400" width="330" height="150" rx="8" class="box oep"/>
     <text x="672" y="438" class="node-title">DL Streamer Pipeline Server</text>

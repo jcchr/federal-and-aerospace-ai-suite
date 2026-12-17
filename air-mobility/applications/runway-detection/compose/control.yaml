@@ -13,12 +13,17 @@ services:
       MQTT_TOPIC: ${MQTT_TOPIC:-runway/detections}
       MQTT_USERNAME: ${MQTT_USERNAME:-}
       MQTT_PASSWORD: ${MQTT_PASSWORD:-}
+      REMOVED_PIPELINES_PATH: /state/removed.json
     ports:
       - "${CONTROL_BIND:-127.0.0.1}:${CONTROL_PORT:-8000}:8000"
     read_only: true
     tmpfs:
       - /tmp
+    volumes:
+      - control-state:/state
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     init: true
     restart: unless-stopped
+volumes:
+  control-state:

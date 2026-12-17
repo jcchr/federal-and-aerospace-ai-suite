@@ -10,17 +10,162 @@ from uuid import uuid4
 from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase, TestClient, TestServer
 
-from backend import create_app
+from backend import Controller, create_app
 from detector import create_app as detector_app
 from contracts import PipelineConfig
 from transport import image_path
 
 
 class ConfigTests(unittest.TestCase):
+    def test_ffmpeg_disconnect_releases_stalled_capture(self):
+        import importlib.util
+        import sys
+        import threading
+        from unittest.mock import patch
+        from urllib.request import ProxyHandler, build_opener
+        spec = importlib.util.spec_from_file_location('camera_capture', Path(__file__).resolve().parents[2] / 'detector_runtime/camera_capture.py')
+        capture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(capture)
+        server = capture.CaptureServer(('127.0.0.1', 0))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        run_id = str(uuid4())
+        config = PipelineConfig.parse({'input_type': 'usb', 'usb_backend': 'ffmpeg'})
+        self.assertTrue(server.reserve(run_id, config))
+        released = threading.Event()
+        original_release = server.release
+        def release(session_id):
+            original_release(session_id)
+            released.set()
+        opener = build_opener(ProxyHandler({}))
+        with patch.object(server, 'release', side_effect=release), \
+             patch.object(capture, 'command', return_value=[sys.executable, '-u', '-c', 'import sys,time; sys.stdout.buffer.write(b"x"); sys.stdout.flush(); time.sleep(30)']):
+            with opener.open(f'http://127.0.0.1:{server.server_port}/stream/{run_id}', timeout=5) as response:
+                self.assertEqual(response.read(1), b'x')
+            self.assertTrue(released.wait(5))
+        self.assertNotIn(run_id, server.sessions)
+
+    def test_ffmpeg_capture_timeout_reports_failure_and_releases_session(self):
+        import importlib.util
+        import sys
+        import threading
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+        from urllib.request import ProxyHandler, build_opener
+        spec = importlib.util.spec_from_file_location('camera_capture', Path(__file__).resolve().parents[2] / 'detector_runtime/camera_capture.py')
+        capture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(capture)
+        server = capture.CaptureServer(('127.0.0.1', 0))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        run_id = str(uuid4())
+        config = PipelineConfig.parse({'input_type': 'usb', 'usb_backend': 'ffmpeg'})
+        self.assertTrue(server.reserve(run_id, config))
+        opener = build_opener(ProxyHandler({}))
+        with patch.object(capture, 'START_TIMEOUT', 0.1), \
+             patch.object(capture, 'command', return_value=[sys.executable, '-c', 'import time; time.sleep(30)']):
+            with self.assertRaises(HTTPError) as error:
+                opener.open(f'http://127.0.0.1:{server.server_port}/stream/{run_id}', timeout=5)
+        self.assertEqual(error.exception.code, 504)
+        self.assertEqual(error.exception.reason, 'Camera did not produce frames')
+        error.exception.close()
+        self.assertNotIn(run_id, server.sessions)
+
+    def test_ffmpeg_capture_session_stream_and_cleanup(self):
+        import importlib.util
+        import json
+        import sys
+        import threading
+        from unittest.mock import patch
+        from urllib.request import ProxyHandler, Request, build_opener
+        spec = importlib.util.spec_from_file_location('camera_capture', Path(__file__).resolve().parents[2] / 'detector_runtime/camera_capture.py')
+        capture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(capture)
+        server = capture.CaptureServer(('127.0.0.1', 0))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        run_id = str(uuid4())
+        base = f'http://127.0.0.1:{server.server_port}'
+        opener = build_opener(ProxyHandler({}))
+        body = json.dumps({'input_type': 'usb', 'usb_backend': 'ffmpeg'}).encode()
+        request = Request(f'{base}/sessions/{run_id}', data=body, method='POST')
+        with patch.object(capture.Path, 'is_char_device', return_value=True), \
+             patch.object(capture, 'command', return_value=[sys.executable, '-c', 'import sys; sys.stdout.buffer.write(b"frames")']):
+            with opener.open(request, timeout=5) as response:
+                self.assertEqual(response.status, 201)
+            with opener.open(f'{base}/stream/{run_id}', timeout=5) as response:
+                self.assertEqual(response.read(), b'frames')
+        self.assertNotIn(run_id, server.sessions)
+
+    def test_camera_mode_enumeration(self):
+        import struct
+        from unittest.mock import patch
+        from detector import camera_modes
+        def ioctl(descriptor, request, data, mutate):
+            index = struct.unpack_from('=I', data)[0]
+            if index:
+                raise OSError()
+            if request == 0xc0405602:
+                data[44:48] = b'MJPG'
+            elif request == 0xc02c564a:
+                struct.pack_into('=III', data, 8, 1, 3840, 2160)
+            elif request == 0xc034564b:
+                struct.pack_into('=III', data, 16, 1, 1, 5)
+        with patch('detector.fcntl.ioctl', side_effect=ioctl):
+            self.assertEqual(camera_modes(9), [{'format': 'mjpeg', 'resolution': '3840x2160', 'framerate': '5/1'}])
+
+    def test_usb_camera_discovery_excludes_metadata_nodes(self):
+        import struct
+        from unittest.mock import patch
+        from detector import usb_cameras
+        paths = [Path('/dev/video0'), Path('/dev/video1'), Path('/dev/video2')]
+        def query(fd, request, capability, mutate):
+            capability[16:24] = b'Camera A' if fd == 10 else b'Camera B'
+            struct.pack_into('=III', capability, 80, 0, 0x80000000,
+                             0x00800000 if fd == 11 else 0x00000001)
+        with patch('detector.Path') as device_path, patch('detector.os.open', side_effect=[10, 11, 12]), \
+                         patch('detector.os.close') as close, patch('detector.fcntl.ioctl', side_effect=query), \
+                         patch('detector.camera_modes', return_value=[{'format': 'mjpeg', 'resolution': '640x480', 'framerate': '30/1'}]):
+            device_path.return_value.glob.return_value = paths
+            self.assertEqual(usb_cameras(), [{'id': '/dev/video0', 'name': 'Camera A'},
+                                              {'id': '/dev/video2', 'name': 'Camera B'}])
+            self.assertEqual(close.call_count, 3)
+
+    def test_usb_camera_discovery_excludes_devices_without_modes(self):
+        import struct
+        from unittest.mock import patch
+        from detector import usb_cameras
+        paths = [Path('/dev/video0'), Path('/dev/video2')]
+        def query(fd, request, capability, mutate):
+            capability[16:24] = b'Camera A' if fd == 10 else b'Camera B'
+            struct.pack_into('=III', capability, 80, 0, 0x80000000, 0x00000001)
+        with patch('detector.Path') as device_path, patch('detector.os.open', side_effect=[10, 12]), \
+             patch('detector.os.close') as close, patch('detector.fcntl.ioctl', side_effect=query), \
+             patch('detector.camera_modes', side_effect=[[], [{'format': 'mjpeg', 'resolution': '640x480', 'framerate': '30/1'}]]):
+            device_path.return_value.glob.return_value = paths
+            self.assertEqual(usb_cameras(), [{'id': '/dev/video2', 'name': 'Camera B'}])
+            self.assertEqual(close.call_count, 2)
+
     def test_schema_rejects_raw_pipelines_and_unsupported_combinations(self):
         for body in ({"pipeline": "fakesrc ! fakesink"}, {"confidence": True},
                      {"device": "CPU ! fakesink"}, {"input_framerate": "0/1"},
                      {"input_type": "video", "preview_mode": "browser-overlay"},
+                     {"input_type": "usb", "preview_mode": "browser-overlay"},
+                     {"input_type": "usb", "usb_device": "/dev/video0 ! fakesink"},
+                     {"input_type": "usb", "usb_device": "/dev/null"},
+                     {"input_type": "usb", "usb_format": "mjpeg ! fakesink"},
+                     {"input_type": "usb", "usb_backend": "ffmpeg ! fakesink"},
+                     {"input_type": "usb", "usb_resolution": "640x480 ! fakesink"},
+                     {"input_type": "usb", "usb_framerate": "241/1"},
                      {"input_type": "rtsp", "rtsp_uri": "rtsp://user:secret@camera/video"}):
             with self.subTest(body=body), self.assertRaises(ValueError):
                 PipelineConfig.parse(body)
@@ -28,6 +173,10 @@ class ConfigTests(unittest.TestCase):
     def test_all_preview_modes_validate(self):
         for mode in ("split", "browser-overlay", "none"):
             self.assertEqual(PipelineConfig.parse({"preview_mode": mode}).preview_mode, mode)
+
+    def test_usb_camera_supports_live_preview(self):
+        config = PipelineConfig.parse({"input_type": "usb", "preview_mode": "split"})
+        self.assertEqual(config.environment()["INPUT_TYPE"], "usb")
 
     def test_image_endpoint_cannot_escape_its_root(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -107,6 +256,7 @@ class BackendTests(AioHTTPTestCase):
     async def get_application(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.runs = []
+        self.cameras = [{"id": "/dev/video0", "name": "Camera A"}, {"id": "/dev/video2", "name": "Camera B"}]
         self.submissions = []
         self.stop_calls = []
         upstream = web.Application()
@@ -152,17 +302,22 @@ class BackendTests(AioHTTPTestCase):
                                       "created": 1})
 
         async def devices(request):
-            return web.json_response({"devices": ["CPU", "GPU"]})
+            return web.json_response({"devices": ["CPU", "GPU"], "cameras": self.cameras})
+
+        async def camera_modes(request):
+            return web.json_response({'modes': [{'format': 'mjpeg', 'resolution': '3840x2160', 'framerate': '5/1'}]})
 
         upstream.add_routes([web.get("/api/runs", runs), web.post("/api/runs", start),
             web.post("/api/runs/{instance_id}/start", restart),
             web.delete("/api/runs/{instance_id}", stop),
             web.get("/api/runs/{instance_id}/preview", preview), web.get("/api/devices", devices),
+            web.get('/api/cameras/{device}/modes', camera_modes),
             web.get("/api/images/{path:.+}", image),
             web.get("/api/previews/{path:.+}", image)])
         self.upstream = TestClient(TestServer(upstream))
         await self.upstream.start_server()
-        return create_app(str(self.upstream.make_url("")), workers=False)
+        return create_app(str(self.upstream.make_url("")), workers=False,
+                  removed_path=Path(self.temporary.name) / "removed.json")
 
     async def tearDownAsync(self):
         await super().tearDownAsync()
@@ -213,6 +368,44 @@ class BackendTests(AioHTTPTestCase):
         self.assertIn(old_id, ids)
         self.assertEqual(len(ids), 1)
 
+    async def test_remove_failed_pipeline_persists_without_stopping_or_hiding_running(self):
+        failed = await self.create()
+        running = await self.create()
+        for run in self.runs:
+            if run["id"] == failed["id"]:
+                run["state"] = "ERROR"
+        await self.app["controller"].reconcile()
+        self.assertEqual((await self.call("POST", f"/api/pipelines/{running['id']}/remove")).status, 409)
+        response = await self.call("POST", f"/api/pipelines/{failed['id']}/remove")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.stop_calls, [])
+        await self.app["controller"].reconcile()
+        snapshot = await (await self.call("GET", "/api/snapshot")).json()
+        self.assertEqual([item["id"] for item in snapshot["pipelines"]], [running["id"]])
+        self.assertTrue(any(run["id"] == failed["id"] for run in self.runs))
+        restored = Controller(str(self.upstream.make_url("")), Path(self.temporary.name) / "removed.json")
+        restored.session = self.app["controller"].session
+        await restored.reconcile()
+        self.assertEqual([item["id"] for item in restored.snapshot()["pipelines"]], [running["id"]])
+        next(run for run in self.runs if run["id"] == failed["id"])["state"] = "RUNNING"
+        await restored.reconcile()
+        self.assertIn(failed["id"], [item["id"] for item in restored.snapshot()["pipelines"]])
+
+    async def test_snapshot_lists_available_cameras(self):
+        await self.app["controller"].reconcile()
+        snapshot = await (await self.call("GET", "/api/snapshot")).json()
+        self.assertEqual(snapshot["cameras"], self.cameras)
+        self.cameras = []
+        await self.app["controller"].reconcile()
+        snapshot = await (await self.call("GET", "/api/snapshot")).json()
+        self.assertEqual(snapshot["cameras"], [])
+
+    async def test_camera_modes_are_proxied(self):
+        response = await self.call('GET', '/api/cameras/video0/modes')
+        self.assertEqual(response.status, 200)
+        self.assertEqual((await response.json())['modes'][0]['resolution'], '3840x2160')
+        self.assertEqual((await self.call('GET', '/api/cameras/invalid/modes')).status, 404)
+
     async def test_mqtt_run_filter_empty_results_order_and_proxy(self):
         import json
         record = await self.create("browser-overlay")
@@ -230,6 +423,87 @@ class BackendTests(AioHTTPTestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(await response.read(), b"jpeg-bytes")
         self.assertEqual((await self.call("GET", path + "/image?image_id=../secret.jpg")).status, 404)
+
+    async def test_detection_history_includes_throttled_inferences(self):
+        import json
+        from unittest.mock import patch
+        record = await self.create()
+        controller = self.app["controller"]
+        payload = {"tags": {"pipeline_id": record["pipeline_id"], "run_id": record["run_id"]}}
+        events = []
+        with patch.object(controller, "emit", side_effect=lambda event, data: events.append((event, data))):
+            with patch("backend.time.time", return_value=100):
+                for timestamp in range(12):
+                    payload.update(timestamp=timestamp, objects=[{"x": timestamp}])
+                    self.assertTrue(controller.ingest(json.dumps(payload)))
+            with patch("backend.time.time", return_value=101):
+                payload.update(timestamp=12, objects=[])
+                self.assertTrue(controller.ingest(json.dumps(payload)))
+        history = controller.snapshot()["pipelines"][0]["detection_history"]
+        self.assertEqual([item["timestamp"] for item in history], list(range(12, 2, -1)))
+        self.assertEqual(history[0]["objects"], [])
+        self.assertEqual(events[-1][1]["history"], history)
+        self.assertEqual(len(events), 2)
+
+    async def test_latency_is_aggregated_per_run_and_expires(self):
+        import json
+        from unittest.mock import patch
+        first = await self.create()
+        second = await self.create()
+        controller = self.app["controller"]
+        payload = {"tags": {"pipeline_id": first["pipeline_id"], "run_id": first["run_id"]},
+                   "timestamp": 0, "latency_ms": 0}
+        with patch("backend.time.monotonic", return_value=100):
+            self.assertTrue(controller.ingest(json.dumps(payload)))
+            payload.update(timestamp=1, latency_ms=40)
+            self.assertTrue(controller.ingest(json.dumps(payload)))
+            payload.update(timestamp=2, latency_ms=-1)
+            self.assertTrue(controller.ingest(json.dumps(payload)))
+            payload.update(timestamp=3, latency_ms=10 ** 400)
+            self.assertTrue(controller.ingest(json.dumps(payload)))
+            payload.update(timestamp=4, latency_ms=True)
+            self.assertTrue(controller.ingest(json.dumps(payload)))
+            items = {item["id"]: item for item in controller.snapshot()["pipelines"]}
+            self.assertEqual(items[first["id"]]["stats"]["latency_ms"], 20)
+            self.assertEqual(items[first["id"]]["stats"]["latency_p95_ms"], 40)
+            self.assertNotIn("latency_ms", items[second["id"]].get("stats", {}))
+        with patch("backend.time.monotonic", return_value=106):
+            item = next(item for item in controller.snapshot()["pipelines"] if item["id"] == first["id"])
+            self.assertNotIn("latency_ms", item.get("stats", {}))
+
+    async def test_unmanaged_pipeline_latency_uses_unique_source(self):
+        import json
+        record = await self.create()
+        controller = self.app["controller"]
+        record.update(pipeline_id=None, run_id=record["id"], source_id="runway-detector-4k")
+        controller.pipelines[record["id"]] = record
+        payload = {"source": "runway-detector-4k", "timestamp": 0, "latency_ms": 32}
+        self.assertTrue(controller.ingest(json.dumps(payload)))
+        self.assertEqual(controller.view(record)["stats"]["latency_ms"], 32)
+        other = {**record, "id": str(uuid4())}
+        controller.pipelines[other["id"]] = other
+        payload["timestamp"] = 1
+        self.assertFalse(controller.ingest(json.dumps(payload)))
+
+    async def test_latency_and_frame_order_reset_on_restart(self):
+        import json
+        record = await self.create()
+        controller = self.app["controller"]
+        payload = {"tags": {"pipeline_id": record["pipeline_id"], "run_id": record["run_id"]},
+                   "timestamp": 100, "latency_ms": 50}
+        self.assertTrue(controller.ingest(json.dumps(payload)))
+        self.runs[0]["state"] = "COMPLETED"
+        await controller.reconcile()
+        response = await self.call("POST", f"/api/pipelines/{record['id']}/start")
+        self.assertEqual(response.status, 202)
+        restarted = await response.json()
+        self.assertNotIn("latency_ms", restarted.get("stats", {}))
+        payload["timestamp"] = 101
+        self.assertFalse(controller.ingest(json.dumps(payload)))
+        payload.update(tags={"pipeline_id": restarted["pipeline_id"], "run_id": restarted["run_id"]},
+                       timestamp=0, latency_ms=20)
+        self.assertTrue(controller.ingest(json.dumps(payload)))
+        self.assertEqual(controller.view(controller.pipelines[record["id"]])["stats"]["latency_ms"], 20)
 
     async def test_no_display_does_not_proxy(self):
         record = await self.create()
@@ -321,6 +595,9 @@ class DetectorTests(AioHTTPTestCase):
         (selection / "manifest.json").write_text(json.dumps({"images": ["KATL-test.jpg"]}))
         self.instances = {}
         self.commands = []
+        self.submissions = []
+        self.capture_sessions = {}
+        self.fail_submission = False
         upstream = web.Application()
 
         async def statuses(request):
@@ -333,6 +610,9 @@ class DetectorTests(AioHTTPTestCase):
         async def create(request):
             body = await request.json()
             self.commands.append(body["pipeline"])
+            self.submissions.append(body)
+            if self.fail_submission:
+                return web.json_response({}, status=500)
             instance_id = str(uuid4())
             self.instances[instance_id] = {"state": "RUNNING", "avg_fps": 10, "frame_fps": 10,
                                            "frame_count": 1, "launch_command": body["pipeline"]}
@@ -342,14 +622,25 @@ class DetectorTests(AioHTTPTestCase):
             self.instances[request.match_info["instance_id"]]["state"] = "ABORTED"
             return web.json_response({"instance_id": request.match_info["instance_id"]})
 
+        async def reserve_capture(request):
+            self.capture_sessions[request.match_info['run_id']] = await request.json()
+            return web.json_response({}, status=201)
+
+        async def release_capture(request):
+            self.capture_sessions.pop(request.match_info['run_id'], None)
+            return web.json_response({})
+
         upstream.add_routes([web.get("/pipelines/status", statuses), web.post("/pipelines", create),
                             web.get("/pipelines/{instance_id}", details),
-                            web.delete("/pipelines/{instance_id}", stop)])
+                            web.delete("/pipelines/{instance_id}", stop),
+                            web.post('/sessions/{run_id}', reserve_capture),
+                            web.delete('/sessions/{run_id}', release_capture)])
         self.upstream = TestClient(TestServer(upstream))
         await self.upstream.start_server()
         runtime = Path(__file__).resolve().parents[2] / "detector_runtime"
         return detector_app(self.root / "images", self.root / "previews", runtime,
-                            str(self.upstream.make_url("")), str(self.upstream.make_url("")))
+                    str(self.upstream.make_url("")), str(self.upstream.make_url("")),
+                    capture_url=str(self.upstream.make_url("")))
 
     async def tearDownAsync(self):
         await super().tearDownAsync()
@@ -378,6 +669,60 @@ class DetectorTests(AioHTTPTestCase):
         response = await self.call("DELETE", f"/api/runs/{records[1]['id']}")
         self.assertEqual(response.status, 202)
         self.assertEqual(sum(row["state"] == "ABORTED" for row in self.instances.values()), 1)
+
+    async def test_restart_assigns_new_run_identity(self):
+        response = await self.call("POST", "/api/runs", {"config": {"preview_mode": "none"}})
+        original = await response.json()
+        self.instances[original["id"]]["state"] = "COMPLETED"
+        response = await self.call("POST", f"/api/runs/{original['id']}/start")
+        self.assertEqual(response.status, 201)
+        restarted = await response.json()
+        self.assertEqual(restarted["pipeline_id"], original["pipeline_id"])
+        self.assertNotEqual(restarted["run_id"], original["run_id"])
+        self.assertIn(restarted["run_id"], self.commands[-1])
+
+    async def test_usb_pipeline_is_submitted_and_recognized(self):
+        from unittest.mock import patch
+        with patch("detector.usb_cameras", return_value=[{"id": "/dev/video2", "name": "Camera"}]):
+            missing = await self.call("POST", "/api/runs", {"config": {"input_type": "usb", "usb_device": "/dev/video0"}})
+            self.assertEqual(missing.status, 409)
+            response = await self.call("POST", "/api/runs", {"config": {"input_type": "usb", "usb_device": "/dev/video2", "preview_mode": "split"}})
+        self.assertEqual(response.status, 201)
+        record = await response.json()
+        self.assertEqual(record["config"]["input_type"], "usb")
+        self.assertIn("v4l2src device=/dev/video2", self.commands[-1])
+        self.assertIn("tee name=preview", self.commands[-1])
+        self.assertFalse(self.submissions[-1]["validate_pipeline"])
+        instance_id = str(uuid4())
+        self.instances[instance_id] = {"state": "RUNNING", "launch_command":
+            'v4l2src device=/dev/video2 ! video/x-raw,width=1280,height=720,framerate=15/1 ! gvadetect device=CPU ! gvametaconvert source="runway-detector-usb"'}
+        records = await (await self.call("GET", "/api/runs")).json()
+        config = next(item for item in records if item["id"] == instance_id)["config"]
+        self.assertEqual((config["input_type"], config["usb_device"], config["usb_format"], config["usb_resolution"], config["usb_framerate"]),
+                 ("usb", "/dev/video2", "raw", "1280x720", "15/1"))
+
+    async def test_ffmpeg_capture_is_reserved_and_released(self):
+        from unittest.mock import patch
+        with patch('detector.usb_cameras', return_value=[{'id': '/dev/video0', 'name': 'Camera'}]):
+            response = await self.call('POST', '/api/runs', {'config': {
+                'input_type': 'usb', 'usb_backend': 'ffmpeg', 'preview_mode': 'split'}})
+        self.assertEqual(response.status, 201)
+        record = await response.json()
+        self.assertIn(record['run_id'], self.capture_sessions)
+        self.assertIn(f"souphttpsrc location=\"http://camera-capture:8000/stream/{record['run_id']}\"", self.commands[-1])
+        self.assertIn('matroskademux ! jpegdec', self.commands[-1])
+        response = await self.call('DELETE', f"/api/runs/{record['id']}")
+        self.assertEqual(response.status, 202)
+        self.assertNotIn(record['run_id'], self.capture_sessions)
+
+    async def test_ffmpeg_capture_is_released_when_submission_fails(self):
+        from unittest.mock import patch
+        self.fail_submission = True
+        with patch('detector.usb_cameras', return_value=[{'id': '/dev/video0', 'name': 'Camera'}]):
+            response = await self.call('POST', '/api/runs', {'config': {
+                'input_type': 'usb', 'usb_backend': 'ffmpeg', 'preview_mode': 'none'}})
+        self.assertEqual(response.status, 502)
+        self.assertEqual(self.capture_sessions, {})
 
     async def test_pipeline_creation_uses_prerequisite_dataset_selection(self):
         import json

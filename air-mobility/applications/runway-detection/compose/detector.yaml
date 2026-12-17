@@ -5,6 +5,10 @@
 x-dlsps-image: &dlsps-image intel/dlstreamer-pipeline-server:2026.3.0-ubuntu24-2.0-rc3@sha256:9bc72334b9cb9892ea32563520ca33be15e5fce2b0a442f3b087910f3719eebd
 
 name: runway-detector
+networks:
+  default:
+    name: ${DETECTOR_NETWORK:-runway-detector_default}
+    external: true
 services:
   # Run the inference pipeline and publish detection metadata.
   dlsps:
@@ -84,6 +88,10 @@ services:
       INPUT_TYPE: ${INPUT_TYPE:-4k}
       INPUT_FRAMERATE: ${INPUT_FRAMERATE:-unlimited}
       RTSP_URI: ${RTSP_URI:-}
+      USB_DEVICE: ${USB_DEVICE:-/dev/video0}
+      USB_FORMAT: ${USB_FORMAT:-mjpeg}
+      USB_RESOLUTION: ${USB_RESOLUTION:-640x480}
+      USB_FRAMERATE: ${USB_FRAMERATE:-30/1}
       MODEL: ${MODEL:-yolo26}
       DEVICE: ${DEVICE:-CPU}
       CONFIDENCE: ${CONFIDENCE:-0.25}

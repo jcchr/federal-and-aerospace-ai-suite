@@ -2,18 +2,38 @@
 // SPDX-License-Identifier: Apache-2.0
 import test from "node:test";
 import assert from "node:assert/strict";
-import {actionsFor, availableDevices, bbox, eventParser, fpsForPipeline, resourceView, formatReading} from "../../control_ui/core.mjs";
+import {actionsFor, availableDevices, bbox, cameraModeOptions, eventParser, fpsForPipeline, latencyForPipeline, resourceView, formatReading, resourceHistory} from "../../control_ui/core.mjs";
+
+test("camera choices contain only reported combinations", () => {
+  const modes = [{format: "mjpeg", resolution: "3840x2160", framerate: "5/1"},
+    {format: "mjpeg", resolution: "640x480", framerate: "30/1"},
+    {format: "nv12", resolution: "640x480", framerate: "15/1"},
+    {format: "other", resolution: "640x480", framerate: "30/1"}];
+  assert.deepEqual(cameraModeOptions(modes, "mjpeg", "3840x2160"),
+    {formats: ["mjpeg", "nv12"], resolutions: ["640x480", "3840x2160"], rates: ["5/1"]});
+  assert.deepEqual(cameraModeOptions(modes, "nv12", "640x480").rates, ["15/1"]);
+});
+
+test("resource history retains five minutes and leaves gaps for stale or unavailable readings", () => {
+  const history = resourceHistory([{time: 1, values: {}}, {time: 1000, values: {CPU: 2}}], {
+    CPU: {state: "ok", value: 0}, GPU: {state: "stale", value: 42}, NPU: undefined,
+  }, 301000);
+  assert.deepEqual(history, [{time: 1000, values: {CPU: 2}},
+    {time: 301000, values: {CPU: 0, GPU: null, NPU: null}}]);
+});
 
 test("available devices are deduplicated and CPU is listed first", () => {
   assert.deepEqual(availableDevices({devices: ["GPU", "NPU", "CPU", "GPU.0", "CPU"]}), ["CPU", "GPU", "GPU.0", "NPU"]);
   assert.deepEqual(availableDevices({devices: ["../bad", "GPU ", 42]}), []);
 });
 
-test("lifecycle controls follow DLSPS state without registry-only removal", () => {
+test("lifecycle controls allow removal only for failed pipelines", () => {
   assert.deepEqual(actionsFor(null), []);
   assert.deepEqual(actionsFor({state: "RUNNING"}), ["stop"]);
   assert.deepEqual(actionsFor({state: "ABORTED"}), []);
-  assert.deepEqual(actionsFor({state: "ERROR"}), ["start"]);
+  assert.deepEqual(actionsFor({state: "ERROR"}), ["start", "remove"]);
+  assert.deepEqual(actionsFor({state: "FAILED"}), ["start", "remove"]);
+  assert.deepEqual(actionsFor({state: "COMPLETED"}), ["start"]);
   assert.deepEqual(actionsFor({desired: "stopped", state: "STOPPING"}), []);
 });
 test("FPS is shown only for a running pipeline", () => {
@@ -21,6 +41,14 @@ test("FPS is shown only for a running pipeline", () => {
   assert.equal(fpsForPipeline(running), 18.25);
   for (const state of ["STOPPED", "STOPPING", "ABORTED", "ERROR", "QUEUED", "UNKNOWN"])
     assert.equal(fpsForPipeline({...running, state, stats: {frame_fps: 18.25}}), null);
+});
+
+test("latency is shown only when a running pipeline has a valid sample", () => {
+  assert.equal(latencyForPipeline({state: "RUNNING", stats: {latency_ms: 0}}), 0);
+  assert.equal(latencyForPipeline({state: "RUNNING", stats: {latency_ms: 41.5}}), 41.5);
+  for (const record of [null, {state: "STOPPED", stats: {latency_ms: 12}},
+    {state: "RUNNING", stats: {}}, {state: "RUNNING", stats: {latency_ms: -1}}])
+    assert.equal(latencyForPipeline(record), null);
 });
 
 test("boxes use source coordinates, support normalized results, and clip safely", () => {

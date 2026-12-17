@@ -5,6 +5,7 @@ WORKDIR /app
 COPY control_service/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && mkdir -p /app/static
+RUN mkdir -p /state && chown 1000:1000 /state
 COPY control_service/*.py /app/
 COPY control_ui /app/static/
 COPY detector_runtime /detector/runtime/

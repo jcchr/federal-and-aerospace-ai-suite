@@ -7,9 +7,11 @@ import asyncio
 from collections import deque
 from contextlib import suppress
 import json
+import math
 import os
 from pathlib import Path
 import re
+import tempfile
 import threading
 import time
 from urllib.parse import quote, urlsplit
@@ -26,7 +28,7 @@ STATIC_ROOT = Path(os.environ.get("STATIC_ROOT", Path(__file__).resolve().parent
 
 
 class Controller:
-    def __init__(self, detector_url):
+    def __init__(self, detector_url, removed_path=None):
         self.url = detector_url.rstrip("/")
         self.session = None
         self.lock = asyncio.Lock()
@@ -36,24 +38,62 @@ class Controller:
         self.closed = False
         self.services = {"detector": "connecting", "mqtt": "connecting"}
         self.devices = []
+        self.cameras = []
         self.metrics = {"state": "unavailable", "sampled": None, "payload": None}
         self.serial = 0
         self.instance_aliases = {}
         self.logical_instances = {}
+        self.removed_path = Path(removed_path) if removed_path else None
+        self.removed = set()
+        if self.removed_path and self.removed_path.exists():
+            data = json.loads(self.removed_path.read_text())
+            if not isinstance(data, list) or len(data) > 4096:
+                raise ValueError("Invalid removed pipeline state")
+            self.removed = {identifier(value) for value in data}
+
+    def save_removed(self, removed):
+        if len(removed) > 4096:
+            raise web.HTTPInsufficientStorage(text="Too many removed pipelines")
+        if self.removed_path:
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", dir=self.removed_path.parent, delete=False) as output:
+                    temporary = output.name
+                    json.dump(sorted(removed), output)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(temporary, self.removed_path)
+            finally:
+                if temporary and os.path.exists(temporary):
+                    os.unlink(temporary)
+        self.removed = removed
 
     async def remote(self, method, path, body=None):
         return await remote_json(self.session, method, self.url + path, body)
 
     def view(self, record):
         view = self.views.get(record["id"], {})
-        return {**record, **{key: value for key, value in view.items() if key != "history"}}
+        result = {**record, **{key: value for key, value in view.items()
+                               if key not in {"history", "detection_history", "latency_samples", "latency_run_id"}}}
+        result["detection_history"] = list(reversed(view.get("detection_history", ())))
+        samples = view.get("latency_samples")
+        if samples:
+            now = time.monotonic()
+            while samples and now - samples[0][0] > 10:
+                samples.popleft()
+            if samples and now - samples[-1][0] <= 5 and record.get("state") == "RUNNING":
+                values = sorted(value for _, value in samples)
+                result["stats"] = {**result.get("stats", {}), "latency_ms": sum(values) / len(values),
+                                   "latency_p95_ms": values[(95 * len(values) + 99) // 100 - 1]}
+        return result
 
     def snapshot(self):
         metrics = self.metrics.copy()
         if metrics["sampled"] and time.time() - metrics["sampled"] > 5:
             metrics["state"] = "stale"
         return {"pipelines": [self.view(record) for record in self.pipelines.values()],
-                "services": self.services.copy(), "metrics": metrics, "devices": self.devices.copy()}
+                "services": self.services.copy(), "metrics": metrics, "devices": self.devices.copy(),
+                "cameras": self.cameras.copy()}
 
     def emit(self, event, data):
         self.serial += 1
@@ -78,6 +118,8 @@ class Controller:
     async def action(self, instance_id, action):
         instance_id = identifier(instance_id)
         async with self.lock:
+            if action == "remove":
+                await self.reconcile_locked()
             current = self.pipelines.get(instance_id)
             if current is None:
                 await self.reconcile_locked()
@@ -86,6 +128,16 @@ class Controller:
                 raise KeyError(instance_id)
             logical_id = instance_id
             real_id = self.logical_instances.get(logical_id, logical_id)
+            if action == "remove":
+                if current["state"] not in {"ERROR", "FAILED"}:
+                    raise web.HTTPConflict(text="Only failed pipelines can be removed")
+                self.save_removed(self.removed | {real_id})
+                self.pipelines.pop(logical_id, None)
+                self.views.pop(logical_id, None)
+                self.instance_aliases.pop(real_id, None)
+                self.logical_instances.pop(logical_id, None)
+                self.emit("removed", {"id": logical_id})
+                return {"id": logical_id, "state": "REMOVED"}
             if action == "stop":
                 if current["state"] in TERMINAL:
                     raise web.HTTPConflict(text="Pipeline is already stopped")
@@ -121,17 +173,28 @@ class Controller:
 
     async def reconcile_locked(self):
         runs = await self.remote("GET", "/api/runs")
+        remaining_removed = self.removed.intersection(run["id"] for run in runs)
+        if remaining_removed != self.removed:
+            self.save_removed(remaining_removed)
         try:
             device_payload = await self.remote("GET", "/api/devices")
             devices = device_payload.get("devices") if isinstance(device_payload, dict) else None
             self.devices = [name for name in devices if isinstance(name, str)] if isinstance(devices, list) else []
+            cameras = device_payload.get("cameras") if isinstance(device_payload, dict) else None
+            self.cameras = [{"id": camera["id"], "name": camera["name"]} for camera in cameras[:64]
+                            if isinstance(camera, dict) and isinstance(camera.get("id"), str) and
+                            re.fullmatch(r"/dev/video(?:0|[1-9][0-9]{0,3})", camera["id"]) and
+                            isinstance(camera.get("name"), str) and len(camera["name"]) <= 64] if isinstance(cameras, list) else []
         except (web.HTTPException, OSError, ValueError, KeyError, TimeoutError):
             self.devices = []
+            self.cameras = []
         self.services["detector"] = "connected"
         previous = self.pipelines
         current = {}
         for run in runs:
             real_id = identifier(run["id"])
+            if real_id in self.removed and run["state"] in {"ERROR", "FAILED"}:
+                continue
             if run["state"] == "ABORTED":
                 logical_id = self.instance_aliases.pop(real_id, None)
                 if logical_id:
@@ -153,6 +216,10 @@ class Controller:
             record = {**run, "id": logical_id, "instance_id": real_id,
                       "desired": "stopped" if run["state"] in TERMINAL else "running"}
             current[logical_id] = record
+            previous_run = previous.get(logical_id)
+            if previous_run and (previous_run.get("run_id") != run.get("run_id") or
+                                 previous_run.get("instance_id") != real_id):
+                self.views.pop(logical_id, None)
             self.views.setdefault(logical_id, {})["stats"] = {key: run.get(key) for key in (
                 "avg_fps", "frame_fps", "frame_count", "elapsed_time", "start_time", "stop_time")}
             if record["config"].get("preview_mode") == "split" and record.get("pipeline_id") and record.get("run_id"):
@@ -173,8 +240,10 @@ class Controller:
                 await self.reconcile()
             except (web.HTTPException, OSError, ValueError, KeyError, TimeoutError):
                 self.services["detector"] = "unavailable"
+                self.cameras = []
             except Exception:
                 self.services["detector"] = "unavailable"
+                self.cameras = []
             try:
                 payload = await self.remote("GET", "/api/metrics")
                 self.metrics = {"state": "ok", "sampled": time.time(), "payload": payload}
@@ -199,6 +268,7 @@ class Controller:
             record = next((item for item in self.pipelines.values()
                            if pipeline_id and run_id and item.get("pipeline_id") == pipeline_id and
                            item.get("run_id") == run_id and item["state"] not in TERMINAL), None)
+            matched_run = record is not None
             if record is None:
                 source = payload.get("source") or payload.get("source_id") or tags.get("source")
                 candidates = [item for item in self.pipelines.values()
@@ -225,11 +295,26 @@ class Controller:
             payload["objects"] = objects
             view["latest"] = payload
             view["received"] = time.time()
+            view.setdefault("detection_history", deque(maxlen=10)).append(payload)
+            latency = payload.get("latency_ms")
+            matched_unmanaged = not record.get("pipeline_id") and pipeline_id is None and run_id is None
+            if (type(latency) in (int, float) and 0 <= latency <= 3_600_000 and math.isfinite(latency) and
+                    (matched_run or matched_unmanaged)):
+                sample_run = record.get("run_id") or instance_id
+                if view.get("latency_run_id") != sample_run:
+                    view["latency_run_id"] = sample_run
+                    view["latency_samples"] = deque(maxlen=2048)
+                samples = view["latency_samples"]
+                now = time.monotonic()
+                while samples and now - samples[0][0] > 10:
+                    samples.popleft()
+                samples.append((now, latency))
             view.setdefault("history", deque(maxlen=50)).append({"image_id": payload.get("image_id")})
             if view["received"] - view.get("emitted", 0) >= 0.2:
                 view["emitted"] = view["received"]
                 self.emit("detections", {"id": instance_id, "run_id": record.get("run_id"),
-                                          "received": view["received"], "payload": payload})
+                                          "received": view["received"], "payload": payload,
+                                          "history": list(reversed(view["detection_history"]))})
             return True
         except (ValueError, KeyError, TypeError, RecursionError):
             return False
@@ -279,9 +364,9 @@ class Controller:
 
 def create_app(detector_url, workers=True,
                mqtt_address="tcp://localhost:1883", mqtt_topic="runway/detections",
-               mqtt_username=None, mqtt_password=None):
+               mqtt_username=None, mqtt_password=None, removed_path=None):
     app = web.Application(middlewares=[boundary], client_max_size=16_384)
-    controller = Controller(detector_url)
+    controller = Controller(detector_url, removed_path)
     app.update(controller=controller)
 
     async def resources(application):
@@ -317,6 +402,12 @@ def create_app(detector_url, workers=True,
     async def snapshot(request):
         return web.json_response(controller.snapshot())
 
+    async def camera_modes(request):
+        name = request.match_info['device']
+        if not re.fullmatch(r'video(?:0|[1-9][0-9]{0,3})', name):
+            raise web.HTTPNotFound()
+        return web.json_response(await controller.remote('GET', f'/api/cameras/{name}/modes'))
+
     async def create(request):
         if len(controller.pipelines) >= 128:
             raise web.HTTPConflict()
@@ -341,6 +432,9 @@ def create_app(detector_url, workers=True,
 
     async def stop(request):
         return web.json_response(await controller.action(identifier(request.match_info["pipeline_id"]), "stop"), status=202)
+
+    async def remove(request):
+        return web.json_response(await controller.action(identifier(request.match_info["pipeline_id"]), "remove"))
 
     async def events(request):
         if len(controller.queues) >= 16:
@@ -413,11 +507,12 @@ def create_app(detector_url, workers=True,
                 "script-src 'self'; style-src 'self'; connect-src 'self'; "
                 "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"})
 
-    app.add_routes([web.get("/", index), web.get("/health", health), web.get("/api/snapshot", snapshot),
+    app.add_routes([web.get("/", index), web.get("/health", health), web.get("/api/snapshot", snapshot), web.get("/api/cameras/{device}/modes", camera_modes),
                     web.get("/api/events", events), web.get("/api/pipelines", snapshot),
                     web.post("/api/pipelines", create), web.get("/api/pipelines/{pipeline_id}", detail),
                     web.post("/api/pipelines/{pipeline_id}/start", start),
                     web.post("/api/pipelines/{pipeline_id}/stop", stop),
+                    web.post("/api/pipelines/{pipeline_id}/remove", remove),
                     web.get("/api/pipelines/{pipeline_id}/image", image)])
     app.router.add_static("/static/", STATIC_ROOT, show_index=False, follow_symlinks=False)
     return app

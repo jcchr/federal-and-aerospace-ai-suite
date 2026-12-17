@@ -28,6 +28,11 @@ class PipelineConfig:
     input_framerate: str = "unlimited"
     confidence: float = 0.25
     rtsp_uri: str = ""
+    usb_device: str = "/dev/video0"
+    usb_backend: str = "gstreamer"
+    usb_format: str = "mjpeg"
+    usb_resolution: str = "640x480"
+    usb_framerate: str = "30/1"
     preview_mode: str = "none"
 
     @classmethod
@@ -43,8 +48,10 @@ class PipelineConfig:
         choices = {
             "model": {"yolo11", "yolo26"},
             "source": {"arcgis", "bingmaps", "flsim", "ges", "xplane"},
-            "input_type": {"original", "4k", "video", "rtsp"},
+            "input_type": {"original", "4k", "video", "rtsp", "usb"},
             "preview_mode": {"split", "browser-overlay", "none"},
+            "usb_format": {"mjpeg", "raw", "yuyv", "nv12"},
+            "usb_backend": {"gstreamer", "ffmpeg"},
         }
         for key, values in choices.items():
             if getattr(config, key) not in values:
@@ -61,6 +68,13 @@ class PipelineConfig:
                 raise ValueError("Invalid input_framerate")
             if Fraction(config.input_framerate) > 240:
                 raise ValueError("Paced input is limited to 240 fps")
+        if not re.fullmatch(r"/dev/video(?:0|[1-9][0-9]{0,3})", config.usb_device):
+            raise ValueError("Invalid USB camera device")
+        if not re.fullmatch(r"[1-9][0-9]{0,3}x[1-9][0-9]{0,3}", config.usb_resolution):
+            raise ValueError("Invalid USB camera resolution")
+        if (not re.fullmatch(r"[1-9][0-9]{0,5}/[1-9][0-9]{0,5}", config.usb_framerate) or
+                Fraction(config.usb_framerate) > 240):
+            raise ValueError("Invalid USB camera frame rate")
         if config.input_type == "rtsp":
             uri = urlsplit(config.rtsp_uri)
             if (uri.scheme not in {"rtsp", "rtsps"} or not uri.hostname or uri.username or

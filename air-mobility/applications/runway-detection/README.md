@@ -20,6 +20,7 @@ the CPU and publishes detections to a local Mosquitto broker.
 - **Hardware choice:** CPU by default, with Intel GPU and NPU options where available.
 - **Detection events:** timestamped MQTT messages to the local broker or a configured external broker.
 - **Operator control:** create, inspect, stop, and restart detector pipelines from the browser UI.
+- **Pipeline performance:** FPS and a rolling 10-second average latency, measured from decoded frames entering inference through metadata conversion. Latency excludes decoding, MQTT delivery, and browser rendering.
 - **Visual results:** source-image overlays, bounded split previews, or no-preview mode.
 - **Resource monitoring:** CPU, memory, and available GPU/NPU telemetry through Metrics Manager.
 - **Local operation:** after models, media, and container images are prepared, inference runs on the edge device without access to the Internet.
@@ -51,6 +52,7 @@ data/images/         Generated demo image sequences and video - created by the d
 | Control UI and API | `runway-control:local` | Serves the browser interface, pipeline controls, event stream, and resource views. |
 | Detector-side adapter | `runway-control:local` | Connects the control service to DLSPS and Metrics Manager; serves source and preview images. |
 | Pipeline starter | `intel/dlstreamer-pipeline-server` | Builds the configured input and inference pipeline, submits it to DLSPS, then exits. |
+| Camera capture | `intel/dlstreamer-pipeline-server` | Provides on-demand USB camera video to the detector-side adapter. |
 | DL Streamer Pipeline Server | `intel/dlstreamer-pipeline-server` | Runs the GStreamer inference pipeline and publishes detection metadata. |
 | MQTT broker | `eclipse-mosquitto` by default, or external MQTT | Carries detection events to the control service and other subscribers. |
 | Metrics Manager | `intel/metrics-manager` | Exposes host and available accelerator telemetry. |

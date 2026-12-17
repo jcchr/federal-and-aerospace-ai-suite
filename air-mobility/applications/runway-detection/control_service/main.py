@@ -23,7 +23,8 @@ def main():
             os.environ.get("DETECTOR_URL", "http://control-adapter:8000"),
             mqtt_address=os.environ.get("MQTT_ADDRESS", "tcp://mosquitto:1883"),
             mqtt_topic=os.environ.get("MQTT_TOPIC", "runway/detections"),
-            mqtt_username=os.environ.get("MQTT_USERNAME"), mqtt_password=os.environ.get("MQTT_PASSWORD"))
+            mqtt_username=os.environ.get("MQTT_USERNAME"), mqtt_password=os.environ.get("MQTT_PASSWORD"),
+            removed_path=os.environ.get("REMOVED_PIPELINES_PATH"))
     else:
         app = detector.create_app(
             os.environ.get("IMAGE_ROOT", "/images"), os.environ.get("PREVIEW_ROOT", "/preview"),
@@ -31,7 +32,8 @@ def main():
             os.environ.get("DLSPS_URL", "http://dlsps:8080"),
             os.environ.get("METRICS_URL", "http://metrics-manager:9090"),
             mqtt_address=os.environ.get("MQTT_PUBLISH_ADDRESS", "mosquitto:1883"),
-            airport=os.environ.get("AIRPORT", "KATL"), source=os.environ.get("SOURCE", "arcgis"))
+            airport=os.environ.get("AIRPORT", "KATL"), source=os.environ.get("SOURCE", "arcgis"),
+            capture_url=os.environ.get("CAMERA_CAPTURE_URL", "http://camera-capture:8000"))
     web.run_app(app, host=args.host, port=args.port, access_log=None, shutdown_timeout=5)
 
 

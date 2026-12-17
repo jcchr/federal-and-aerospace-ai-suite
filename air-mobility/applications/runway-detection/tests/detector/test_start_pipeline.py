@@ -24,6 +24,77 @@ METADATA_SPEC = importlib.util.spec_from_file_location(
 image_metadata = importlib.util.module_from_spec(METADATA_SPEC)
 METADATA_SPEC.loader.exec_module(image_metadata)
 
+LATENCY_SPEC = importlib.util.spec_from_file_location(
+    "latency", Path(__file__).parents[2] / "detector_runtime" / "latency.py")
+latency = importlib.util.module_from_spec(LATENCY_SPEC)
+LATENCY_SPEC.loader.exec_module(latency)
+
+
+class LatencyTests(unittest.TestCase):
+    def test_marker_is_attached_and_result_contains_elapsed_milliseconds(self):
+        class Frame:
+            def __init__(self):
+                self.content = ['{"timestamp": 0}']
+
+            def messages(self):
+                return list(self.content)
+
+            def remove_message(self, message):
+                self.content.remove(message)
+
+            def add_message(self, message):
+                self.content.append(message)
+
+        frame = Frame()
+        with patch.object(latency.time, "monotonic_ns", side_effect=[1_000_000_000, 1_042_000_000]):
+            self.assertTrue(latency.LatencyStart().process(frame))
+            self.assertTrue(latency.LatencyFinish().process(frame))
+        self.assertEqual(json.loads(frame.content[0]), {"timestamp": 0, "latency_ms": 42.0})
+
+    @unittest.skipUnless(os.environ.get("RUN_DLSPS_LATENCY_TEST") == "1",
+                         "Run in the pinned DLSPS image with a mounted YOLO11 model")
+    def test_latency_survives_real_inference_without_creating_detections(self):
+        import gc
+        gi = importlib.import_module("gi")
+        gi.require_version("Gst", "1.0")
+        Gst = importlib.import_module("gi.repository.Gst")
+        VideoFrame = importlib.import_module("gstgva").VideoFrame
+        Gst.init(None)
+        module = start_pipeline.quoted(str(Path(__file__).parents[2] / "detector_runtime" / "latency.py"))
+        model = start_pipeline.quoted(os.environ.get("RUNWAY_LATENCY_TEST_MODEL", "/models/yolo11/model.xml"))
+        description = ("videotestsrc num-buffers=3 pattern=black ! "
+                       "video/x-raw,format=BGR,width=640,height=360,framerate=10/1 ! "
+                       f"gvapython module={module} class=LatencyStart function=process ! "
+                       f"gvadetect model={model} device=CPU nireq=0 threshold=1 ! queue ! "
+                       "gvametaconvert add-empty-results=true ! "
+                       f"gvapython module={module} class=LatencyFinish function=process ! "
+                       "identity name=observed ! fakesink sync=false")
+        pipeline = Gst.parse_launch(description)
+        received = []
+
+        def observe(pad, info):
+            frame = VideoFrame(info.get_buffer(), caps=pad.get_current_caps())
+            received.extend(json.loads(message) for message in frame.messages())
+            return Gst.PadProbeReturn.OK
+
+        pipeline.get_by_name("observed").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, observe)
+        try:
+            pipeline.set_state(Gst.State.PLAYING)
+            message = pipeline.get_bus().timed_pop_filtered(30 * Gst.SECOND, Gst.MessageType.ERROR | Gst.MessageType.EOS)
+            self.assertIsNotNone(message, "GStreamer pipeline timed out")
+            if message.type == Gst.MessageType.ERROR:
+                self.fail(str(message.parse_error()))
+        finally:
+            pipeline.set_state(Gst.State.NULL)
+            pipeline = None
+            gc.collect()
+        self.assertEqual(len(received), 3)
+        self.assertEqual([item["timestamp"] for item in received], [0, 100_000_000, 200_000_000])
+        for item in received:
+            self.assertGreaterEqual(item["latency_ms"], 0)
+            self.assertNotIn(latency.MARKER, item)
+            self.assertFalse(item.get("objects"))
+
 
 class ImageMetadataTests(unittest.TestCase):
     def setUp(self):
@@ -117,6 +188,33 @@ class PipelineInputTests(unittest.TestCase):
         self.assertIn('model-instance-id="runway-detector-4k"', pipeline)
         self.assertIn("device=CPU", pipeline)
 
+    def test_usb_input_does_not_require_a_dataset(self):
+        pipeline = start_pipeline.build_pipeline({"INPUT_TYPE": "usb"}, self.root / "missing")
+        self.assertIn("v4l2src device=/dev/video0 ! image/jpeg,width=640,height=480,framerate=30/1 ! jpegdec ! videoconvert", pipeline)
+        self.assertIn("queue leaky=downstream max-size-buffers=1", pipeline)
+        self.assertIn('source="runway-detector-usb"', pipeline)
+        self.assertNotIn("image_metadata.py", pipeline)
+
+        managed = {"pipeline_id": str(uuid4()), "run_id": str(uuid4()), "preview_mode": "none"}
+        ffmpeg = start_pipeline.build_pipeline({"INPUT_TYPE": "usb", "USB_BACKEND": "ffmpeg"}, self.root, managed)
+        self.assertIn(f"http://camera-capture:8000/stream/{managed['run_id']}", ffmpeg)
+        self.assertIn("timeout=15 retries=0", ffmpeg)
+        self.assertIn("matroskademux ! jpegdec", ffmpeg)
+        with self.assertRaises(ValueError):
+            start_pipeline.build_pipeline({"INPUT_TYPE": "usb", "USB_BACKEND": "ffmpeg"}, self.root)
+
+        selected = start_pipeline.build_pipeline({"INPUT_TYPE": "usb", "USB_DEVICE": "/dev/video2"}, self.root)
+        self.assertIn("v4l2src device=/dev/video2", selected)
+
+        raw = start_pipeline.build_pipeline({"INPUT_TYPE": "usb", "USB_FORMAT": "raw",
+                             "USB_RESOLUTION": "1280x720", "USB_FRAMERATE": "15/1"}, self.root)
+        self.assertIn("video/x-raw,width=1280,height=720,framerate=15/1 ! videoconvert", raw)
+        for settings in ({"USB_DEVICE": "/dev/video0 ! fakesink"}, {"USB_DEVICE": "/dev/null"},
+                 {"USB_FORMAT": "mjpeg ! fakesink"}, {"USB_RESOLUTION": "640x480 ! fakesink"},
+                 {"USB_FRAMERATE": "0/1"}, {"USB_FRAMERATE": "241/1"}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                start_pipeline.build_pipeline({"INPUT_TYPE": "usb", **settings}, self.root)
+
     def test_model_instance_id_is_unique_per_managed_run(self):
         first = {"pipeline_id": str(uuid4()), "run_id": str(uuid4()), "preview_mode": "none"}
         second = {"pipeline_id": str(uuid4()), "run_id": str(uuid4()), "preview_mode": "none"}
@@ -127,6 +225,15 @@ class PipelineInputTests(unittest.TestCase):
         self.assertIn(f'model-instance-id="{first_id}"', first_pipeline)
         self.assertIn(f'model-instance-id="{second_id}"', second_pipeline)
         self.assertNotEqual(first_id, second_id)
+
+    def test_latency_surrounds_inference_and_metadata_conversion(self):
+        managed = {"pipeline_id": str(uuid4()), "run_id": str(uuid4()), "preview_mode": "none"}
+        for config in (None, managed):
+            with self.subTest(managed=config is not None):
+                pipeline = start_pipeline.build_pipeline({}, self.root, config)
+                self.assertLess(pipeline.index("class=LatencyStart"), pipeline.index("gvadetect"))
+                self.assertLess(pipeline.index("gvametaconvert"), pipeline.index("class=LatencyFinish"))
+                self.assertLess(pipeline.index("class=LatencyFinish"), pipeline.index("gvametapublish"))
 
     def test_device_selects_the_requested_pipeline_target(self):
         standalone = start_pipeline.build_pipeline({"DEVICE": "GPU"}, self.root)
@@ -143,8 +250,8 @@ class PipelineInputTests(unittest.TestCase):
                 self.assertNotIn("KATL_arcgis/manifest.json", pipeline)
                 self.assertIn("/runtime/image_metadata.py", pipeline)
                 self.assertIn("class=ImageMetadata function=process kwarg=", pipeline)
-                self.assertLess(pipeline.index("gvametaconvert"), pipeline.index("gvapython"))
-                self.assertLess(pipeline.index("gvapython"), pipeline.index("gvametapublish"))
+                self.assertLess(pipeline.index("gvametaconvert"), pipeline.index("class=ImageMetadata"))
+                self.assertLess(pipeline.index("class=ImageMetadata"), pipeline.index("gvametapublish"))
 
     def test_split_preview_converts_before_watermark(self):
         managed = {"pipeline_id": str(uuid4()), "run_id": str(uuid4()), "preview_mode": "split"}
@@ -382,7 +489,9 @@ class PipelineInputTests(unittest.TestCase):
             "INPUT_TYPE": "rtsp", "RTSP_URI": "rtsp://camera.example:8554/runway?profile=main",
             "AIRPORT": "ignored", "SOURCE": "ignored", "INPUT_FRAMERATE": "ignored", "DEVICE": "GPU",
         }, self.root / "missing-images")
-        self.assertIn('uridecodebin uri="rtsp://camera.example:8554/runway?profile=main" ! videoconvert', pipeline)
+        self.assertIn('uridecodebin uri="rtsp://camera.example:8554/runway?profile=main" '
+                  '! queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 '
+                  '! videoconvert', pipeline)
         self.assertIn("device=GPU", pipeline)
         self.assertIn('source="runway-detector-rtsp"', pipeline)
         self.assertIn('topic="runway/detections"', pipeline)
@@ -391,6 +500,38 @@ class PipelineInputTests(unittest.TestCase):
         self.assertIn('uri="rtsps://camera.example/stream"', start_pipeline.build_pipeline({
             "INPUT_TYPE": "rtsp", "RTSP_URI": "rtsps://camera.example/stream"
         }, self.root / "missing-images"))
+
+    @unittest.skipUnless(os.environ.get("RUN_DLSPS_RTSP_QUEUE_TEST") == "1",
+                         "Run in the pinned DLSPS image with RUN_DLSPS_RTSP_QUEUE_TEST=1")
+    def test_rtsp_queue_drops_old_frames_when_processing_is_slow(self):
+        import gc
+        import time
+        gi = importlib.import_module("gi")
+        gi.require_version("Gst", "1.0")
+        Gst = importlib.import_module("gi.repository.Gst")
+        Gst.init([])
+        source = start_pipeline.rtsp_input("rtsp://camera.example/stream")
+        queue = source.split(" ! ", 1)[1]
+        pipeline = Gst.parse_launch("videotestsrc is-live=true num-buffers=60 ! "
+            "video/x-raw,framerate=30/1,width=320,height=240 ! " + queue +
+            " ! identity name=slow sleep-time=100000 ! fakesink sync=false")
+        count = []
+        pipeline.get_by_name("slow").get_static_pad("src").add_probe(
+            Gst.PadProbeType.BUFFER, lambda pad, info: count.append(1) or Gst.PadProbeReturn.OK)
+        started = time.monotonic()
+        try:
+            pipeline.set_state(Gst.State.PLAYING)
+            message = pipeline.get_bus().timed_pop_filtered(10 * Gst.SECOND, Gst.MessageType.ERROR | Gst.MessageType.EOS)
+            self.assertIsNotNone(message, "GStreamer pipeline timed out")
+            if message.type == Gst.MessageType.ERROR:
+                self.fail(str(message.parse_error()))
+            self.assertLess(len(count), 50)
+            self.assertGreater(len(count), 1)
+            self.assertLess(time.monotonic() - started, 5)
+        finally:
+            pipeline.set_state(Gst.State.NULL)
+            pipeline = None
+            gc.collect()
 
     def test_rtsp_rejects_missing_invalid_and_credentialed_uris(self):
         for uri in ("", "http://camera/stream", "rtsp:///stream", "rtsp://user:password@camera/stream",

@@ -22,6 +22,10 @@ export DOWNLOAD_RETRIES ?= 3
 export INPUT_TYPE ?= 4k
 export INPUT_FRAMERATE ?= unlimited
 export RTSP_URI ?=
+export USB_CAMERA_DEVICE ?=
+export USB_FORMAT ?= mjpeg
+export USB_RESOLUTION ?= 640x480
+export USB_FRAMERATE ?= 30/1
 export MODEL ?= yolo26
 export DEVICE ?= CPU
 export CONFIDENCE ?= 0.25
@@ -47,8 +51,10 @@ help:
 	@echo '  make test         Run detector and host prerequisite tests'
 	@echo
 	@echo 'Options: MODEL_DIR=<path> IMAGE_DIR=<path> AIRPORT=KATL SOURCE=arcgis IMAGE_COUNT=500'
-	@echo '         INPUT_TYPE=original|4k|video|rtsp INPUT_FRAMERATE=unlimited|1/1'
+	@echo '         INPUT_TYPE=original|4k|video|rtsp|usb INPUT_FRAMERATE=unlimited|1/1'
 	@echo '         MODEL=yolo26 DEVICE=GPU CONFIDENCE=0.25 RTSP_URI=<uri>'
+	@echo '         USB_CAMERA_DEVICE=/dev/video0 (optional camera passthrough)'
+	@echo '         USB_FORMAT=mjpeg|raw USB_RESOLUTION=640x480 USB_FRAMERATE=30/1'
 	@echo '         METRICS_ENABLED=true MOSQUITTO_ENABLED=true'
 	@echo '         MQTT_HOST=<tcp://host:port or ssl://host:port> MQTT_TOPIC=runway/detections'
 

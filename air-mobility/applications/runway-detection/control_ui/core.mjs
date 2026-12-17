@@ -7,15 +7,34 @@ export function availableDevices(payload) {
   return [...new Set(valid)].sort((a, b) => (a === "CPU" ? -1 : b === "CPU" ? 1 : a.localeCompare(b)));
 }
 
+export function cameraModeOptions(modes, format, resolution) {
+  const valid = Array.isArray(modes) ? modes.filter(mode => mode &&
+    ["mjpeg", "yuyv", "nv12"].includes(mode.format) &&
+    typeof mode.resolution === "string" && /^[1-9][0-9]{0,3}x[1-9][0-9]{0,3}$/.test(mode.resolution) &&
+    typeof mode.framerate === "string" && /^[1-9][0-9]{0,5}\/[1-9][0-9]{0,5}$/.test(mode.framerate)) : [];
+  const formats = [...new Set(valid.map(mode => mode.format))];
+  const resolutions = [...new Set(valid.filter(mode => mode.format === format).map(mode => mode.resolution))]
+    .sort((first, second) => Number(first.split("x")[0]) - Number(second.split("x")[0]));
+  const rates = [...new Set(valid.filter(mode => mode.format === format && mode.resolution === resolution).map(mode => mode.framerate))];
+  return {formats, resolutions, rates};
+}
+
 export function fpsForPipeline(record) {
   if (!record || record.state !== "RUNNING") return null;
   return Number.isFinite(record.stats?.frame_fps) ? record.stats.frame_fps : null;
+}
+
+export function latencyForPipeline(record) {
+  if (!record || record.state !== "RUNNING") return null;
+  const latency = record.stats?.latency_ms;
+  return Number.isFinite(latency) && latency >= 0 ? latency : null;
 }
 
 export function actionsFor(record) {
   if (!record) return [];
   if (record.state === "ABORTED") return [];
   if (record.state === "STOPPING") return [];
+  if (["ERROR", "FAILED"].includes(record.state)) return ["start", "remove"];
   return ["ABORTED", "COMPLETED", "ERROR", "FAILED", "STOPPED"].includes(record.state) ? ["start"] : ["stop"];
 }
 
@@ -120,4 +139,10 @@ export function resourceView(envelope, selectedHost = "", now = Date.now()) {
 export function formatReading(reading) {
   if (reading.value === null) return "Unavailable";
   return `${reading.value.toLocaleString("en-US", {maximumFractionDigits: 1})} ${reading.unit === "C" ? "\u00b0C" : reading.unit}`;
+}
+
+export function resourceHistory(history, readings, now = Date.now()) {
+  const values = Object.fromEntries(Object.entries(readings).map(([name, reading]) =>
+    [name, reading?.state === "ok" && Number.isFinite(reading.value) ? reading.value : null]));
+  return [...history.filter(sample => sample.time >= now - 300000 && sample.time < now), {time: now, values}];
 }
