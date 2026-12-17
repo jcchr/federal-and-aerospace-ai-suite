@@ -12,10 +12,17 @@ override IMAGE_DIR := $(abspath $(if $(filter /%,$(IMAGE_DIR)),$(IMAGE_DIR),$(RO
 
 .PHONY: help clean test
 .PHONY: help check clean test
+.PHONY: host-prereq detector-host-prereq
 help:
 	@echo 'Run app targets with make -C detector_app <target> or make -C control_app <target>.'
 	@echo 'Run make check here to check host prerequisites and prepared artifacts offline.'
 	@echo 'Run make clean here to remove DATA_DIR, MODEL_DIR, IMAGE_DIR, .env, and Python caches.'
+
+host-prereq:
+	bash "$(ROOT)/detector_scripts/host_prereq.sh"
+
+detector-host-prereq:
+	bash "$(ROOT)/detector_scripts/host_prereq.sh" --detector
 
 check:
 	@MODEL_DIR="$(MODEL_DIR)" IMAGE_DIR="$(IMAGE_DIR)" PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/detector_scripts/check_prereq.py"

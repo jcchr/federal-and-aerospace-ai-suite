@@ -71,7 +71,7 @@ model-license:
 	  case "$${answer:-}" in y|Y|yes|YES|Yes) ;; *) printf '%s\n' 'Model download cancelled. No AGPL-licensed models were downloaded.' >&2; exit 1;; esac
 
 host-prereq:
-	@bash "$(ROOT)/detector_scripts/host_prereq.sh"
+	$(MAKE) -C "$(ROOT)" detector-host-prereq
 
 pull-images:
 	bash "$(ROOT)/detector_scripts/docker.sh" compose --project-name runway-detector --project-directory "$(ROOT)" --env-file "$(ENV_FILE)" -f "$(ROOT)/compose/detector.yaml" pull --policy always

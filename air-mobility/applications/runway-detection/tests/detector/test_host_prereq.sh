@@ -2,7 +2,35 @@
 set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-source <(sed '/^check_os$/,$d' "$SCRIPT_DIR/../../detector_scripts/host_prereq.sh")
+source "$SCRIPT_DIR/../../detector_scripts/host_prereq.sh"
+
+(
+  calls=()
+  check_os() { calls+=(os); }
+  apt_install() { [[ $* == 'ca-certificates curl python3' ]]; calls+=(packages); }
+  install_docker() { calls+=(docker); }
+  install_gpu() { calls+=(gpu); }
+  install_npu() { calls+=(npu); }
+  check_docker_access() { calls+=(access); }
+  info() { :; }
+  unset RELOGIN
+  main
+  [[ ${calls[*]} == 'os packages docker access' ]]
+)
+
+(
+  calls=()
+  check_os() { calls+=(os); }
+  apt_install() { [[ $* == 'ca-certificates curl python3' ]]; calls+=(packages); }
+  install_docker() { calls+=(docker); }
+  install_gpu() { calls+=(gpu); }
+  install_npu() { calls+=(npu); }
+  check_docker_access() { calls+=(access); }
+  info() { :; }
+  unset RELOGIN
+  main --detector
+  [[ ${calls[*]} == 'os packages docker gpu npu access' ]]
+)
 
 (
   clinfo() { printf '%s\n' 'Platform #0: Intel(R) OpenCL Graphics' ' `-- Device #0: Intel(R) Graphics [0x7d41]'; }

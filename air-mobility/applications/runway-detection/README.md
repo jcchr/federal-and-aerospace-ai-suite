@@ -69,9 +69,8 @@ detector-side adapter:
 | Requirement | Notes |
 |-------------|-------|
 | Ubuntu x86-64 | Ubuntu 24.04 and 26.04 are validated; WSL2 is supported. |
-| GNU Make and Python 3 | Used by setup scripts, readiness checks, and tests. |
-| Docker Engine and Docker Compose | The current user must be able to access the local Docker daemon. |
-| Sudo access | Needed when setup installs host packages or accelerator drivers. |
+| GNU Make and sudo | Needed to run the host prerequisite installer; `make` and `sudo` must already be available. |
+| Python 3, Docker Engine, and Docker Compose | Installed or checked by the shared host prerequisite target; the current user needs Docker daemon access. |
 | Internet access and disk space | Initial setup downloads container images, models, and demo images. |
 | Intel GPU/NPU drivers | Optional; required only when selecting that accelerator. CPU is the default. |
 
@@ -129,11 +128,11 @@ Run these commands from the application root unless a target uses `-C`:
 | `make check` | Offline readiness check for host, devices, models, media, and runtime images. |
 | `make test` | Run detector, control API, and UI tests. |
 | `make clean` | Remove generated data, `.env`, and Python caches under the configured application paths. |
-| `make -C detector_app prereq` | Install/check host prerequisites, prepare both models, build required images, and pull runtime images. |
+| `make -C detector_app prereq` | Install/check shared host prerequisites and detector-specific drivers, prepare both models, build required images, and pull runtime images. |
 | `make -C detector_app demo-prereq` | Download the selected LARD V2 test images and generate 4K frames and video. |
 | `make -C detector_app run` / `stop` | Start or stop the detector stack and detector-side adapter. |
 | `make -C detector_app test` | Run detector and host-prerequisite tests. |
-| `make -C control_app prereq` | Build the control UI/API image. |
+| `make -C control_app prereq` | Install/check shared host prerequisites, then build the control UI/API image. |
 | `make -C control_app run` / `stop` | Start or stop the local control app. |
 | `make -C control_app test` / `test-ui` | Run the control backend/API tests or offline JavaScript UI tests. |
 

@@ -305,12 +305,20 @@ class LauncherTests(unittest.TestCase):
     def test_detector_start_builds_control_image_before_compose_up(self):
         result = subprocess.run(["make", "-C", str(ROOT / "detector_app"), "-n", "run"],
                                 cwd=ROOT, check=True, capture_output=True, text=True)
-        self.assertIn("docker compose --project-name control-app", result.stdout)
+        self.assertIn('detector_scripts/docker.sh" compose --project-name control-app', result.stdout)
         self.assertIn("build --build-arg HTTP_PROXY", result.stdout)
         self.assertIn("bash", result.stdout)
         self.assertIn("detector_scripts/compose.sh\" run", result.stdout)
         self.assertLess(result.stdout.index(" build --build-arg HTTP_PROXY"),
                         result.stdout.index("detector_scripts/compose.sh\" run"))
+
+    def test_control_prereq_runs_shared_host_setup_before_image_build(self):
+        result = subprocess.run(["make", "-C", str(ROOT / "control_app"), "-n", "prereq"],
+                                cwd=ROOT, check=True, capture_output=True, text=True)
+        self.assertIn("detector_scripts/host_prereq.sh", result.stdout)
+        self.assertIn("build --build-arg HTTP_PROXY", result.stdout)
+        self.assertLess(result.stdout.index("detector_scripts/host_prereq.sh"),
+                        result.stdout.index("build --build-arg HTTP_PROXY"))
 
     def test_optional_services_and_offline_start(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -2,9 +2,8 @@
 # SPDX-FileCopyrightText: (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 #
-# Host prerequisites for the runway detection pipeline (run by `make -C detector_app prereq`).
-# Installs missing base packages and Docker Engine + Compose, then installs the
-# Intel GPU compute runtime and Intel NPU driver only when that hardware exists.
+# Shared host prerequisites for the runway detection application.
+# Pass --detector to install accelerator drivers when Intel hardware is detected.
 # Safe to re-run: installed components are detected and skipped.
 set -Eeuo pipefail
 
@@ -215,11 +214,26 @@ check_docker_access() {
   fail "cannot reach the Docker daemon as $USER; check 'bash detector_scripts/docker.sh info'"
 }
 
-check_os
-apt_install ca-certificates curl python3
-install_docker
-install_gpu
-install_npu
-[[ -z ${RELOGIN:-} ]] || info "Group membership updated; application Docker commands will refresh access when needed"
-check_docker_access
-info "Host prerequisites satisfied"
+main() {
+  local detector=false
+  case ${1:-} in
+    "") ;;
+    --detector) detector=true ;;
+    *) fail "Usage: $0 [--detector]" ;;
+  esac
+
+  check_os
+  apt_install ca-certificates curl python3
+  install_docker
+  if [[ $detector == true ]]; then
+    install_gpu
+    install_npu
+  fi
+  [[ -z ${RELOGIN:-} ]] || info "Group membership updated; application Docker commands will refresh access when needed"
+  check_docker_access
+  info "Host prerequisites satisfied"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi
